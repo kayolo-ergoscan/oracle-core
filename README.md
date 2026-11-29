@@ -1,3 +1,5 @@
+> **ErgoScan's oracle-core.** Branch `ergoscan` of upstream [ergoplatform/oracle-core](https://github.com/ergoplatform/oracle-core): what we changed and why — [ERGOSCAN.md](ERGOSCAN.md) · [по-русски](ERGOSCAN.ru.md).
+
 # Oracle Core v2.0
 
 The oracle core requires that the user has access to a public node with activated extra option to create txs. Furthermore, each oracle core is designed to work with only a single oracle pool. If an operator runs several oracles in several oracle pools then a single full node can be used, but several instances of oracle cores must be run (and set with different API ports).
