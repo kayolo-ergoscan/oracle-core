@@ -622,6 +622,9 @@ fn main_loop_iteration(
             {
                 note_refresh_short(refresh_tip);
             }
+            if !is_refresh && oracle_box_not_visible_yet(&build_action_tuple_res) {
+                return Ok(Duration::from_secs(1));
+            }
             if let Some((action, report)) =
                 log_and_continue_if_non_fatal(change_address.network(), build_action_tuple_res)?
             {
@@ -664,6 +667,44 @@ fn main_loop_iteration(
         return Ok(Duration::from_millis(200));
     }
     Ok(pause_after(&pool_state, epoch_length, height))
+}
+
+/// Right after the block that confirms our datapoint, one pass can still see the old epoch
+/// state and try to post again; our new oracle box is not in the node's view yet, so the box
+/// selector answers "Not enough tokens". Since 22 Nov 2026 that was an ERROR line 30–50 times a
+/// day, each time once, gone a second later. Now one INFO line and the same 1 s pause. The
+/// same answer for longer than this is a real problem and is logged as an error again.
+const ORACLE_BOX_LAG_MAX: Duration = Duration::from_secs(30);
+
+fn oracle_box_not_visible_yet(
+    res: &Result<(PoolAction, PoolActionReport), PoolCommandError>,
+) -> bool {
+    use ergo_lib::wallet::box_selector::BoxSelectorError;
+    static EPISODE: std::sync::Mutex<Option<(std::time::Instant, std::time::Instant)>> =
+        std::sync::Mutex::new(None);
+    let missing_tokens = matches!(
+        res,
+        Err(PoolCommandError::PublishDatapointActionError(
+            PublishDatapointActionError::BoxSelector(BoxSelectorError::NotEnoughTokens(_))
+        ))
+    );
+    if !missing_tokens {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let mut episode = EPISODE.lock().unwrap();
+    let first = match *episode {
+        // A pause of more than 10 s since the last one starts a new episode.
+        Some((first, last)) if now.duration_since(last) < Duration::from_secs(10) => first,
+        _ => {
+            log::info!(
+                "Datapoint: our oracle box is not in the node's view yet (right after a block), next pass in 1 s"
+            );
+            now
+        }
+    };
+    *episode = Some((first, now));
+    now.duration_since(first) < ORACLE_BOX_LAG_MAX
 }
 
 fn refresh_double_spend(err: &anyhow::Error) -> bool {
