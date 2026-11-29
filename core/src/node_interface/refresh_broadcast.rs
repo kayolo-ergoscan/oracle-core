@@ -421,30 +421,44 @@ fn log_outcome(outcome: &SubmitOutcome) {
 /// time, including when the local node answers double-spend. Peer replies do
 /// not delay the local post, and a local 400 is not posted again.
 pub fn broadcast_refresh_json(local_node: &str, tx_id: &str, tx_json: &str) -> Vec<SubmitOutcome> {
-    let client = match Client::builder()
-        .connect_timeout(Duration::from_secs(1))
-        .timeout(LOCAL_SUBMIT_TIMEOUT)
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            return vec![SubmitOutcome {
-                url: local_node.to_string(),
-                ok: false,
-                status: None,
-                detail: err.to_string(),
-            }];
-        }
+    let first_wave = first_wave_for(tx_id);
+    if first_wave {
+        // P2P (flag file): our node gets the same bytes by P2P too. Own thread, and first:
+        // 29 Nov 2026 a client build before it held the hand-off back by ~24 ms.
+        crate::p2p_push::push_refresh_json_async(tx_id, tx_json);
+    }
+    let Some(client) = local_client() else {
+        return vec![SubmitOutcome {
+            url: local_node.to_string(),
+            ok: false,
+            status: None,
+            detail: "http client could not be built".to_string(),
+        }];
     };
     let local = normalize_base(local_node);
-    let body = tx_json.to_string();
-    if first_wave_for(tx_id) {
-        // P2P (flag file): our node gets the same bytes by P2P too. Own thread.
-        crate::p2p_push::push_refresh_json_async(tx_id, tx_json);
+    if first_wave {
+        let body = tx_json.to_string();
         let local_for_peers = local.clone();
         std::thread::spawn(move || fanout_refresh_to_peers(&local_for_peers, &body));
     }
-    vec![submit_local_refresh(&client, &local, tx_json)]
+    vec![submit_local_refresh(client, &local, tx_json)]
+}
+
+/// One client for every refresh POST to the local node, built once (a build costs 10-30 ms).
+pub(crate) fn local_client() -> Option<&'static Client> {
+    static LOCAL_CLIENT: std::sync::OnceLock<Option<Client>> = std::sync::OnceLock::new();
+    LOCAL_CLIENT
+        .get_or_init(|| {
+            // Races are ~12 min apart: drop idle connections well before the node would, so a
+            // race never meets a socket the node already closed (a local connect is ~0.1 ms).
+            Client::builder()
+                .connect_timeout(Duration::from_secs(1))
+                .timeout(LOCAL_SUBMIT_TIMEOUT)
+                .pool_idle_timeout(Duration::from_secs(20))
+                .build()
+                .ok()
+        })
+        .as_ref()
 }
 
 /// One POST to the local node. No peer fanout. The early-refresh retry uses

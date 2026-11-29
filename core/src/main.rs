@@ -372,6 +372,8 @@ fn main() {
                 });
             }
             height_watch::spawn(ORACLE_CONFIG.node_url.to_string());
+            // Build the local refresh client now, not in the first race.
+            let _ = crate::node_interface::refresh_broadcast::local_client();
             loop {
                 let pause = match main_loop_iteration(
                     oracle_pool.clone(),
@@ -899,8 +901,14 @@ fn realign_prepared(
     // is usually stored a few ms after the header, while the node spends 200–550 ms applying it;
     // checking here lets checked bytes leave as early as the unchecked guess did.
     let started = std::time::Instant::now();
+    let mut tries = 0u32;
     let (outputs, spent) = loop {
+        tries += 1;
         if let Some(body) = node_api.block_boxes_at(tip) {
+            log::info!(
+                "Refresh block check: body of block {tip} read in {} ms ({tries} tries)",
+                started.elapsed().as_millis()
+            );
             break body;
         }
         if started.elapsed() >= REALIGN_BODY_WAIT {
@@ -911,7 +919,7 @@ fn realign_prepared(
             );
             return Realign::Wait;
         }
-        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     };
     let el = u64::try_from(
         POOL_CONFIG

@@ -121,8 +121,11 @@ Getting the datapoint into the epoch is what gives an operator the right to coll
 - `split-wallet` command: puts pure ERG outputs in front and keeps tokens on their own boxes. It
   refuses to touch oracle-seat NFTs
   ([`split_wallet.rs`](core/src/cli_commands/split_wallet.rs)).
-- `vendor/ergo-node-interface`: a copy of the crate's 0.5.0 (MIT). The only change: node calls
-  time out after 1 s to connect and 2 s in total, so a stuck call cannot hide the next block.
+- `vendor/ergo-node-interface`: a copy of the crate's 0.5.0 (MIT). Two changes: node calls time
+  out after 1 s to connect and 2 s in total, so a stuck call cannot hide the next block; and one
+  HTTP client is built once and reused. Building a client costs 10–30 ms, a call on a reused one
+  about 1 ms. With it, the check against block L−1 has the block body about 25 ms after the
+  header instead of about 60 ms (measured 29 Nov 2026).
 - `rust-toolchain`: 1.88.0, the toolchain we build and run with.
 
 ## Running it

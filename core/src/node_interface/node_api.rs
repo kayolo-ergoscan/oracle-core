@@ -645,13 +645,11 @@ impl NodeApi {
                 "submit still in flight, not posting again".to_string(),
             ));
         }
-        let client = reqwest::blocking::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(1))
-            .timeout(std::time::Duration::from_secs(8))
-            .build()
-            .map_err(|err| NodeApiError::Broadcast(err.to_string()))?;
+        let client = crate::node_interface::refresh_broadcast::local_client().ok_or_else(|| {
+            NodeApiError::Broadcast("http client could not be built".to_string())
+        })?;
         let outcome = crate::node_interface::refresh_broadcast::submit_local_refresh(
-            &client,
+            client,
             ORACLE_CONFIG.node_url.as_str(),
             tx_json,
         );
