@@ -138,8 +138,10 @@ Getting the datapoint into the epoch is what gives an operator the right to coll
 ## Running it
 
 ```sh
-cargo build --release -p oracle-core
+cargo build --release --locked -p oracle-core
 ```
+
+`--locked` builds with the exact dependency versions in `Cargo.lock`, the ones our oracle runs.
 
 Configure and run the oracle as upstream describes in [README.md](README.md). Then the optional
 parts:
