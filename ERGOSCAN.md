@@ -43,15 +43,17 @@ so its refresh can only go into block L+1. By then the epoch has usually been co
    L−2, a watch reads this pool's prices in the mempool every 300 ms. When a price arrives that
    the prepared refresh lacks, or one it took leaves the mempool, the refresh is prepared and
    signed again, so block L−1 more often confirms it as it is
-   ([`mempool_oracle.rs`](core/src/mempool_oracle.rs)).
+   ([`mempool_oracle.rs`](core/src/mempool_oracle.rs)). The first signed refresh is kept next
+   to the new one: a price that reaches the mempool late often misses block L−1, and then the
+   earlier refresh is the one that matches.
 2. **See block L−1 at once.** The tip comes from the node's own log line `New height`, the
    earliest clock there is ([`height_watch.rs`](core/src/height_watch.rs)). `/info` and a header
    poll are the backup. The main loop runs every 50 ms and wakes the moment the tip moves.
 3. **Check against block L−1.** Before a single byte leaves, the prepared set is compared with
    the body of block L−1 (`realign_prepared` in [`main.rs`](core/src/main.rs)). The body is
    stored a few ms after the header, while the node still spends 100–500 ms applying it. If the
-   block confirms the same prices, the signed bytes go out as they are. If not, the refresh is
-   rebuilt from what the block shows and signed again.
+   block confirms the same prices as one of the two prepared refreshes, its signed bytes go out
+   as they are. If not, the refresh is rebuilt from what the block shows and signed again.
 4. **Outputs born at L−1.** The refresh outputs get creation height L−1, and the scripts are
    proved for height L (`BORN_ONE_BELOW_INCLUSION` in
    [`refresh.rs`](core/src/pool_commands/refresh.rs)). With creation height L, a node that has
@@ -94,7 +96,8 @@ So the signed refresh goes out three ways at once
 
 - **P2P to our own node**, through [oracle-p2p](https://github.com/kayolo-ergoscan/oracle-p2p),
   a small P2P client we wrote for this. It is switched on by the file `p2p-refresh.on` in the
-  oracle's working directory.
+  oracle's working directory. The job for it is encoded when the refresh is signed, so after the
+  check it leaves first, from the same thread, before the REST posts.
 - **REST to our own node.** The answers that only mean “the node is still on the old state”
   (script failure, creation height ahead) are retried with the same bytes a few ms later.
   Anything else is final.

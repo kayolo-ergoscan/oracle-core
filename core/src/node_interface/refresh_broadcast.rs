@@ -423,9 +423,10 @@ fn log_outcome(outcome: &SubmitOutcome) {
 pub fn broadcast_refresh_json(local_node: &str, tx_id: &str, tx_json: &str) -> Vec<SubmitOutcome> {
     let first_wave = first_wave_for(tx_id);
     if first_wave {
-        // P2P (flag file): our node gets the same bytes by P2P too. Own thread, and first:
-        // 29 Nov 2026 a client build before it held the hand-off back by ~24 ms.
-        crate::p2p_push::push_refresh_json_async(tx_id, tx_json);
+        // P2P (flag file): our node gets the same bytes by P2P too, first: 29 Nov 2026 a client
+        // build before it held the hand-off back by ~24 ms. Usually already handed over by the
+        // caller; the datagram was encoded at signing (`push_refresh_now`, once per tx id).
+        crate::p2p_push::push_refresh_now(tx_id, tx_json);
     }
     let Some(client) = local_client() else {
         return vec![SubmitOutcome {

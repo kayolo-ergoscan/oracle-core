@@ -567,6 +567,8 @@ impl NodeApi {
             NodeApiError::Broadcast("failed to encode the signed refresh".to_string())
         })?;
         let tx_id = signed_tx.id();
+        // The P2P datagram is built here, off the race (see `p2p_push::REFRESH_JOBS`).
+        crate::p2p_push::prepare_refresh_job(&signed_tx);
         log::info!(
             "Refresh tx shape: inputs={} json={}",
             signed_tx.inputs.len(),

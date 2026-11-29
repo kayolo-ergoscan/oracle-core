@@ -29,6 +29,18 @@ struct Prepared {
     min_start_height: u32,
     /// Set by the guess watch: the mempool has prices this guess did not see.
     stale: bool,
+    /// The first signed guess for this sign tip, kept when the guess watch prepared again.
+    alt: Option<Variant>,
+}
+
+/// 29 Nov 2026: the guess watch twice added a price that reached the mempool late, block L−1
+/// did not carry it (1 927 371, 1 927 389), and the refresh was rebuilt after the block (~85 ms)
+/// and lost. The earlier guess would have matched. Both stay signed; the block picks.
+struct Variant {
+    action: RefreshAction,
+    candidates: Vec<PostedOracleBox>,
+    mempool_ids: Vec<String>,
+    early_json: (String, String),
 }
 
 /// What the guess watch compares with the mempool.
@@ -57,7 +69,28 @@ pub(crate) fn store(
         sign_at_tip.saturating_add(1),
         mempool_ids.len()
     );
-    *PREPARED.lock().unwrap() = Some(Prepared {
+    let mut slot = PREPARED.lock().unwrap();
+    // A guess prepared again for the same tip keeps the first signed one as its variant.
+    let alt = match slot.take() {
+        Some(old)
+            if old.pool_creation == pool_creation
+                && old.sign_at_tip == sign_at_tip
+                && !old.aligned =>
+        {
+            match (old.alt, old.early_json) {
+                (Some(first), _) => Some(first),
+                (None, Some(early_json)) => Some(Variant {
+                    action: old.action,
+                    candidates: old.candidates,
+                    mempool_ids: old.mempool_ids,
+                    early_json,
+                }),
+                (None, None) => None,
+            }
+        }
+        _ => None,
+    };
+    *slot = Some(Prepared {
         pool_creation,
         sign_at_tip,
         action,
@@ -69,7 +102,37 @@ pub(crate) fn store(
         epoch,
         min_start_height,
         stale: false,
+        alt,
     });
+}
+
+/// Candidates and mempool ids of the earlier variant, while the guess is not yet checked.
+pub(crate) fn alt_view(sign_at: u64) -> Option<(Vec<PostedOracleBox>, Vec<String>)> {
+    let slot = PREPARED.lock().unwrap();
+    let prepared = slot.as_ref()?;
+    if prepared.sign_at_tip != sign_at || prepared.aligned {
+        return None;
+    }
+    let alt = prepared.alt.as_ref()?;
+    Some((alt.candidates.clone(), alt.mempool_ids.clone()))
+}
+
+/// Block L−1 matches the earlier variant: it becomes the checked guess. Returns its signed
+/// bytes `(tx id, json)`.
+pub(crate) fn promote_alt(sign_at: u64) -> Option<(String, String)> {
+    let mut slot = PREPARED.lock().unwrap();
+    let prepared = slot.as_mut()?;
+    if prepared.sign_at_tip != sign_at || prepared.aligned {
+        return None;
+    }
+    let alt = prepared.alt.take()?;
+    prepared.action = alt.action;
+    prepared.candidates = alt.candidates;
+    prepared.mempool_ids = alt.mempool_ids;
+    prepared.aligned = true;
+    prepared.early_json = Some(alt.early_json.clone());
+    prepared.signed_json = None;
+    Some(alt.early_json)
 }
 
 /// The guess while the tip is still L−2 (`tip` + 1 is its sign tip) and not yet checked

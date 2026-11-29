@@ -105,12 +105,97 @@ pub(crate) fn push_datapoint(tx: &Transaction) -> PushOutcome {
     outcome
 }
 
-/// Refresh bytes, as JSON from the signer. Returns at once; the push and its log line run on
-/// their own thread. Called once per signed refresh (first peer wave of that tx id).
-pub(crate) fn push_refresh_json_async(tx_id: &str, tx_json: &str) {
-    if !std::path::Path::new(REFRESH_FLAG).exists() {
+/// Refresh jobs encoded when the tx was signed: (tx id, job datagram). 29 Nov 2026, block
+/// 1 927 383: 24 ms passed between "prepared bytes stand" and the job at the service, most of
+/// it reading the signed JSON back (3–7 ms) and encoding it (~1 ms) on two fresh threads, while
+/// the rival's refresh reached our node 17 ms before ours. Signing is not in the race (L−2), so
+/// the datagram is built there. A few entries: the guess, its earlier variant, a rebuild.
+static REFRESH_JOBS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+/// Tx ids already handed over, so a second caller for the same bytes does not push again.
+/// 12: the first guess, up to 8 prepares again (`PREPARE_AGAIN_MAX`), a rebuild, a margin.
+static REFRESH_PUSHED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+const REFRESH_KEEP: usize = 12;
+
+/// Called by the signer right after a refresh is signed.
+pub(crate) fn prepare_refresh_job(tx: &Transaction) {
+    let Ok(bytes) = tx.sigma_serialize_bytes() else {
+        return;
+    };
+    let tx_id = tx.id().to_string();
+    let body = job_json_with(&tx_id, &bytes, REFRESH_TIMING);
+    if body.len() > 65_000 {
+        return; // the late path reports it
+    }
+    let mut jobs = REFRESH_JOBS.lock().unwrap();
+    jobs.retain(|(id, _)| *id != tx_id);
+    jobs.push((tx_id, body));
+    let extra = jobs.len().saturating_sub(REFRESH_KEEP);
+    jobs.drain(..extra);
+}
+
+fn first_push_of(tx_id: &str) -> bool {
+    let mut pushed = REFRESH_PUSHED.lock().unwrap();
+    if pushed.iter().any(|id| id == tx_id) {
+        return false;
+    }
+    pushed.push(tx_id.to_string());
+    let extra = pushed.len().saturating_sub(REFRESH_KEEP);
+    pushed.drain(..extra);
+    true
+}
+
+/// Hand a signed refresh to the service now. The datagram leaves on the caller's thread when it
+/// was encoded at signing; only the wait for the answer and its log line run on a thread of
+/// their own. Once per tx id; later callers return at once.
+pub(crate) fn push_refresh_now(tx_id: &str, tx_json: &str) {
+    if !std::path::Path::new(REFRESH_FLAG).exists() || !first_push_of(tx_id) {
         return;
     }
+    let started = Instant::now();
+    let ready = REFRESH_JOBS
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| id == tx_id)
+        .map(|(_, body)| body.clone());
+    let Some(body) = ready else {
+        push_refresh_json_thread(tx_id, tx_json);
+        return;
+    };
+    let tx_id = tx_id.to_string();
+    let socket = match send_job(&body) {
+        Ok(socket) => socket,
+        Err(why) => {
+            log::info!("Refresh p2p: not handed over: tx={tx_id} {why}");
+            return;
+        }
+    };
+    let spawned = std::thread::Builder::new()
+        .name("refresh-p2p".to_string())
+        .spawn(move || {
+            let (outcome, reply) = wait_reply(&socket, REFRESH_TIMING.wait);
+            log_refresh_outcome(&tx_id, started, outcome, &reply);
+        });
+    if let Err(err) = spawned {
+        log::warn!("Refresh p2p: thread failed: {err}");
+    }
+}
+
+fn log_refresh_outcome(tx_id: &str, started: Instant, outcome: PushOutcome, reply: &str) {
+    let ms = started.elapsed().as_millis();
+    match outcome {
+        PushOutcome::Accepted => log::info!("Refresh p2p: accepted by our node in {ms} ms: tx={tx_id} {reply}"),
+        PushOutcome::NotAccepted(why) => log::info!("Refresh p2p: not accepted in {ms} ms: tx={tx_id} {why}"),
+        PushOutcome::Off => {}
+    }
+}
+
+/// Kept for callers without a pre-encoded job: reads the JSON back on its own thread.
+pub(crate) fn push_refresh_json_async(tx_id: &str, tx_json: &str) {
+    push_refresh_now(tx_id, tx_json);
+}
+
+fn push_refresh_json_thread(tx_id: &str, tx_json: &str) {
     let tx_id = tx_id.to_string();
     let tx_json = tx_json.to_string();
     let spawned = std::thread::Builder::new()
@@ -129,12 +214,7 @@ pub(crate) fn push_refresh_json_async(tx_id: &str, tx_json: &str) {
                 return;
             }
             let (outcome, reply) = push(&tx_id, &tx, REFRESH_TIMING);
-            let ms = started.elapsed().as_millis();
-            match outcome {
-                PushOutcome::Accepted => log::info!("Refresh p2p: accepted by our node in {ms} ms: tx={tx_id} {reply}"),
-                PushOutcome::NotAccepted(why) => log::info!("Refresh p2p: not accepted in {ms} ms: tx={tx_id} {why}"),
-                PushOutcome::Off => {}
-            }
+            log_refresh_outcome(&tx_id, started, outcome, &reply);
         });
     if let Err(err) = spawned {
         log::warn!("Refresh p2p: thread failed: {err}");
@@ -152,14 +232,25 @@ fn push(tx_id: &str, tx: &Transaction, timing: Timing) -> (PushOutcome, String) 
         let why = format!("tx too large for one datagram: {} bytes", body.len());
         return (PushOutcome::NotAccepted(why), String::new());
     }
-    let socket = match UdpSocket::bind("127.0.0.1:0") {
-        Ok(s) => s,
-        Err(err) => return (PushOutcome::NotAccepted(format!("bind: {err}")), String::new()),
+    let socket = match send_job(&body) {
+        Ok(socket) => socket,
+        Err(why) => return (PushOutcome::NotAccepted(why), String::new()),
     };
-    if let Err(err) = socket.send_to(body.as_bytes(), CONTROL) {
-        return (PushOutcome::NotAccepted(format!("send: {err}")), String::new());
-    }
-    let deadline = Instant::now() + timing.wait;
+    wait_reply(&socket, timing.wait)
+}
+
+/// One job datagram to the service; the socket stays open for its answers.
+fn send_job(body: &str) -> Result<UdpSocket, String> {
+    let socket = UdpSocket::bind("127.0.0.1:0").map_err(|err| format!("bind: {err}"))?;
+    socket
+        .send_to(body.as_bytes(), CONTROL)
+        .map_err(|err| format!("send: {err}"))?;
+    Ok(socket)
+}
+
+/// The outcome and the last reply line of the service, within `wait`.
+fn wait_reply(socket: &UdpSocket, wait: Duration) -> (PushOutcome, String) {
+    let deadline = Instant::now() + wait;
     let mut buf = vec![0u8; 8192];
     loop {
         let left = deadline.saturating_duration_since(Instant::now());

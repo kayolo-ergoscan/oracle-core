@@ -1016,6 +1016,33 @@ fn realign_prepared(
     let (keep, add) =
         prepared_refresh::plan_alignment(&candidate_ids, &mempool_ids, &output_ids, &usable, &spent);
     let dropped = candidates.len() - keep.len();
+    if !keep_prepared_bytes(dropped, add.len(), KEEP_PREPARED_WHEN_BLOCK_ONLY_ADDS) {
+        // The earlier signed guess (see `prepared_refresh::Variant`) may match where this one
+        // does not: the same rule, its bytes are sent as they are.
+        if let Some((alt_candidates, alt_mempool)) = prepared_refresh::alt_view(tip) {
+            let alt_ids: Vec<String> = alt_candidates
+                .iter()
+                .map(|b| b.get_box().box_id().to_string())
+                .collect();
+            let (alt_keep, alt_add) = prepared_refresh::plan_alignment(
+                &alt_ids,
+                &alt_mempool,
+                &output_ids,
+                &usable,
+                &spent,
+            );
+            let alt_dropped = alt_candidates.len() - alt_keep.len();
+            if keep_prepared_bytes(alt_dropped, alt_add.len(), KEEP_PREPARED_WHEN_BLOCK_ONLY_ADDS) {
+                if let Some((alt_id, alt_json)) = prepared_refresh::promote_alt(tip) {
+                    log::info!(
+                        "Refresh block check: block {tip} matches the earlier guess ({} prices), its bytes stand: tx={alt_id}",
+                        alt_candidates.len()
+                    );
+                    return Realign::Send(alt_id, alt_json);
+                }
+            }
+        }
+    }
     if keep_prepared_bytes(dropped, add.len(), KEEP_PREPARED_WHEN_BLOCK_ONLY_ADDS) {
         prepared_refresh::mark_aligned(tip);
         if !add.is_empty() {
@@ -1223,6 +1250,7 @@ fn send_guess_when_short(tip: u64) -> bool {
 }
 
 fn post_realigned(node_api: &NodeApi, tx_id: &str, json: &str) -> EarlyPost {
+    crate::p2p_push::push_refresh_now(tx_id, json);
     let url = crate::oracle_config::ORACLE_CONFIG
         .node_url
         .as_str()
@@ -1372,6 +1400,8 @@ fn post_early_until_ready(
             }
         }
     }
+    // The checked bytes go to the P2P service first, from this thread (pre-encoded at signing).
+    crate::p2p_push::push_refresh_now(tx_id, json);
     let state_behind = crate::height_watch::full_height()
         .map(|height| height < tip)
         .unwrap_or(true);
