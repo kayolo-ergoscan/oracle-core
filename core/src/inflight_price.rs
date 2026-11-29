@@ -30,6 +30,19 @@ pub(crate) fn note_signed_datapoint(tx_id: String) {
     *LAST_SIGNED.lock().unwrap() = Some(tx_id);
 }
 
+/// A datapoint tx for our seat found in the mempool, not posted by this run (29 Nov 2026: after
+/// a restart). Held like our own: no second datapoint and no fee bump while it is there.
+pub(crate) fn adopt_waiting_datapoint(pool_creation: u64, tip: u64, tx_id: String) {
+    log::info!(
+        "Datapoint: tx {tx_id} for our seat is already in the mempool (posted before this run), not building another"
+    );
+    *INFLIGHT.lock().unwrap() = Some(InflightPrice {
+        pool_creation,
+        tx_id,
+        submitted_at_tip: tip,
+    });
+}
+
 pub(crate) fn bind_signed_datapoint(pool_creation: u64, tip: u64) {
     let Some(tx_id) = LAST_SIGNED.lock().unwrap().take() else {
         return;

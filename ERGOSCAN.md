@@ -39,7 +39,11 @@ so its refresh can only go into block L+1. By then the epoch has usually been co
 
 1. **Prepare at L−2.** While the tip is L−2, the refresh for block L is built and signed in
    advance ([`prepared_refresh.rs`](core/src/prepared_refresh.rs)). It uses the prices in the
-   chain plus those in the mempool, because most of those land in block L−1.
+   chain plus those in the mempool, because most of those land in block L−1. While the tip is
+   L−2, a watch reads this pool's prices in the mempool every 300 ms. When a price arrives that
+   the prepared refresh lacks, or one it took leaves the mempool, the refresh is prepared and
+   signed again, so block L−1 more often confirms it as it is
+   ([`mempool_oracle.rs`](core/src/mempool_oracle.rs)).
 2. **See block L−1 at once.** The tip comes from the node's own log line `New height`, the
    earliest clock there is ([`height_watch.rs`](core/src/height_watch.rs)). `/info` and a header
    poll are the backup. The main loop runs every 50 ms and wakes the moment the tip moves.
@@ -113,6 +117,9 @@ Getting the datapoint into the epoch is what gives an operator the right to coll
 - Right after a refresh the node's index can still show the old pool box. For one tick, while
   our collected box is above the pool box and the tip has not moved past it, no new datapoint is
   built.
+- After a restart, the datapoint the previous run posted can still be in the mempool. Before
+  building a new one, the oracle looks for a mempool price box of its own seat; if there is one,
+  that tx counts as the datapoint in flight, and no second one is built.
 - With `p2p-datapoint.on` in the working directory, the datapoint also goes to our node over P2P
   first. REST follows as before, and the answer “already in the mempool” counts as success.
 
@@ -164,6 +171,7 @@ files and the service, everything goes through REST as before.
 | [`core/src/p2p_push.rs`](core/src/p2p_push.rs) | Hand-off to oracle-p2p, flag files |
 | [`core/src/state.rs`](core/src/state.rs) | When a datapoint or a refresh is due |
 | [`core/src/inflight_price.rs`](core/src/inflight_price.rs) | One datapoint in flight, no fee bumps |
+| [`core/src/mempool_oracle.rs`](core/src/mempool_oracle.rs) | Pool prices in the mempool: the L−2 watch, our own price after a restart |
 
 Comments in the code keep the dated history of each rule: which block showed the problem, and
 what changed.

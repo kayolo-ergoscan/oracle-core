@@ -27,6 +27,7 @@ mod cli_commands;
 mod contracts;
 mod datapoint_source;
 mod inflight_price;
+mod mempool_oracle;
 mod default_parameters;
 mod explorer_api;
 mod get_boxes;
@@ -372,6 +373,7 @@ fn main() {
                 });
             }
             height_watch::spawn(ORACLE_CONFIG.node_url.to_string());
+            mempool_oracle::spawn_guess_watch();
             // Build the local refresh client now, not in the first race.
             let _ = crate::node_interface::refresh_broadcast::local_client();
             loop {
@@ -554,6 +556,15 @@ fn main_loop_iteration(
         return Ok(Duration::from_millis(50));
     }
     if prepared_refresh::waiting(refresh_tip) {
+        if prepared_refresh::take_stale(refresh_tip) {
+            prepare_refresh_again(
+                &oracle_pool,
+                height,
+                node_api,
+                change_address,
+                datapoint_source,
+            );
+        }
         sign_prepared_early(refresh_tip, node_api);
         return Ok(Duration::from_millis(50));
     }
@@ -625,7 +636,7 @@ fn main_loop_iteration(
                             }
                             report_storage.write().unwrap().add(report);
                         }
-                        Err(err) if refresh_double_spend(&err) => {
+                        Err(err) if is_refresh && refresh_double_spend(&err) => {
                             note_refresh_lost(refresh_tip);
                         }
                         Err(err) => return Err(err),
@@ -748,6 +759,16 @@ fn hold_inflight_price(
     if price_hold_fast(pool_creation, tip, el) && !claim_price_retry(tip) {
         log_refresh_watch_once(tip);
         return true;
+    }
+    // A new datapoint is about to be built. 29 Nov 2026: after a restart our earlier one was
+    // still in the mempool; the new run built another every pass (a double spend of it) until
+    // the next block. One small mempool read here, only right before a build.
+    if inflight_tx_id(pool_creation).is_none() {
+        if let Some(tx_id) = mempool_oracle::own_price_waiting() {
+            inflight_price::adopt_waiting_datapoint(pool_creation, tip, tx_id.clone());
+            log_price_hold_once(tip, &tx_id);
+            return true;
+        }
     }
     false
 }
@@ -1744,7 +1765,16 @@ fn maybe_prepare_refresh(
     match built {
         Ok((PoolAction::Refresh(action), _)) => {
             let (candidates, mempool_ids) = seen.unwrap_or_default();
-            prepared_refresh::store(pool_creation, sign_at, action, candidates, mempool_ids);
+            let min_start_height = u32::try_from(sign_at.saturating_sub(el)).unwrap_or(0);
+            prepared_refresh::store(
+                pool_creation,
+                sign_at,
+                action,
+                candidates,
+                mempool_ids,
+                live.pool_box_epoch_id,
+                min_start_height,
+            );
             sign_prepared_early(tip, node_api);
         }
         Ok((PoolAction::PublishDatapoint(_), _)) => {}
@@ -1760,6 +1790,59 @@ fn maybe_prepare_refresh(
         }
         Err(err) => log_prepare_once(tip, &format!("Refresh prepare failed: {err}")),
     }
+}
+
+/// At most this many extra prepares per sign tip. Each one is a full build and an early
+/// signature (~50–90 ms), on the main loop while the tip is L−2.
+const PREPARE_AGAIN_MAX: u32 = 8;
+
+/// The guess watch saw prices in the mempool that the prepared guess lacks: build it again
+/// while the tip is still L−2, so block L−1 more often confirms it as it is.
+fn prepare_refresh_again(
+    oracle_pool: &OraclePool,
+    height: BlockHeight,
+    node_api: &NodeApi,
+    change_address: &NetworkAddress,
+    datapoint_source: &RuntimeDataPointSource,
+) {
+    static COUNT: std::sync::Mutex<(u64, u32)> = std::sync::Mutex::new((0, 0));
+    let tip = u64::from(height.0);
+    {
+        let mut count = COUNT.lock().unwrap();
+        if count.0 != tip {
+            *count = (tip, 0);
+        }
+        if count.1 >= PREPARE_AGAIN_MAX {
+            return;
+        }
+        count.1 += 1;
+    }
+    let pool_state = match oracle_pool.get_live_epoch_state() {
+        Ok(live) => PoolState::LiveEpoch(live),
+        Err(err) => {
+            log::warn!("Refresh prepare again: no epoch state ({err:?}), keeping the guess");
+            return;
+        }
+    };
+    let epoch_length = POOL_CONFIG
+        .refresh_box_wrapper_inputs
+        .contract_inputs
+        .contract_parameters()
+        .epoch_length();
+    let started = std::time::Instant::now();
+    maybe_prepare_refresh(
+        &pool_state,
+        epoch_length,
+        height,
+        oracle_pool,
+        node_api,
+        change_address,
+        datapoint_source,
+    );
+    log::info!(
+        "Refresh prepare again took {} ms",
+        started.elapsed().as_millis()
+    );
 }
 
 fn log_prepare_once(tip: u64, message: &str) {

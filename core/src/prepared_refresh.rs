@@ -1,10 +1,12 @@
 //! Unsigned refresh built on the block before it can be submitted.
 //! The loop that sees L−1 only signs and posts this tx.
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use crate::actions::RefreshAction;
 use crate::box_kind::PostedOracleBox;
+use crate::oracle_types::EpochCounter;
 
 struct Prepared {
     pool_creation: u64,
@@ -21,6 +23,21 @@ struct Prepared {
     early_json: Option<(String, String)>,
     /// Signed bytes for `sign_at_tip`. Reused until the tip changes.
     signed_json: Option<(String, String)>,
+    /// The pool epoch and the oldest creation height a price may have (exclusive): what the
+    /// guess watch needs to tell this epoch's prices in the mempool.
+    epoch: EpochCounter,
+    min_start_height: u32,
+    /// Set by the guess watch: the mempool has prices this guess did not see.
+    stale: bool,
+}
+
+/// What the guess watch compares with the mempool.
+pub(crate) struct WatchView {
+    pub sign_at: u64,
+    pub epoch: EpochCounter,
+    pub min_start_height: u32,
+    pub candidate_ids: HashSet<String>,
+    pub mempool_ids: HashSet<String>,
 }
 
 static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
@@ -31,6 +48,8 @@ pub(crate) fn store(
     action: RefreshAction,
     candidates: Vec<PostedOracleBox>,
     mempool_ids: Vec<String>,
+    epoch: EpochCounter,
+    min_start_height: u32,
 ) {
     let inputs = action.transaction_context.spending_tx.inputs.len();
     log::info!(
@@ -47,7 +66,60 @@ pub(crate) fn store(
         aligned: false,
         early_json: None,
         signed_json: None::<(String, String)>,
+        epoch,
+        min_start_height,
+        stale: false,
     });
+}
+
+/// The guess while the tip is still L−2 (`tip` + 1 is its sign tip) and not yet checked
+/// against a block or already marked out of date.
+pub(crate) fn watch_view(tip: u64) -> Option<WatchView> {
+    let slot = PREPARED.lock().unwrap();
+    let prepared = slot.as_ref()?;
+    if prepared.sign_at_tip != tip.saturating_add(1) || prepared.aligned || prepared.stale {
+        return None;
+    }
+    Some(WatchView {
+        sign_at: prepared.sign_at_tip,
+        epoch: prepared.epoch,
+        min_start_height: prepared.min_start_height,
+        candidate_ids: prepared
+            .candidates
+            .iter()
+            .map(|b| b.get_box().box_id().to_string())
+            .collect(),
+        mempool_ids: prepared.mempool_ids.iter().cloned().collect(),
+    })
+}
+
+/// Mark the guess for `sign_at` out of date, only while the tip is still L−2. Checked under
+/// the same lock the block check takes, so a guess already checked against block L−1 is never
+/// touched. True when the mark was set.
+pub(crate) fn flag_stale(sign_at: u64, tip: u64) -> bool {
+    let mut slot = PREPARED.lock().unwrap();
+    let Some(prepared) = slot.as_mut() else {
+        return false;
+    };
+    let still_l2 = crate::height_watch::current_tip() == Some(tip);
+    if prepared.sign_at_tip != sign_at || prepared.aligned || !still_l2 {
+        return false;
+    }
+    prepared.stale = true;
+    true
+}
+
+/// Take the out-of-date mark of the guess waiting at L−2. True once per mark.
+pub(crate) fn take_stale(tip: u64) -> bool {
+    let mut slot = PREPARED.lock().unwrap();
+    let Some(prepared) = slot.as_mut() else {
+        return false;
+    };
+    if prepared.sign_at_tip != tip.saturating_add(1) || prepared.aligned || !prepared.stale {
+        return false;
+    }
+    prepared.stale = false;
+    true
 }
 
 /// Candidates and mempool ids for the block check, once per prepared tx.
