@@ -196,7 +196,9 @@ impl NodeApi {
             .parse_response_to_json(self.node.send_get_req(format!("/blocks/at/{height}").as_str()))
             .ok()?;
         let header_id = if ids.len() == 1 {
-            ids[0].as_str()?.to_string()
+            let id = ids[0].as_str()?.to_string();
+            crate::p2p_push::note_checked_header(height, &id);
+            id
         } else {
             // Two headers at this height (a short fork): take the one on the best chain.
             let best = self

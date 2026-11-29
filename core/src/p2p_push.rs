@@ -20,6 +20,73 @@ use ergo_lib::ergotree_ir::serialization::SigmaSerializable;
 const FLAG: &str = "p2p-datapoint.on";
 const REFRESH_FLAG: &str = "p2p-refresh.on";
 const CONTROL: &str = "127.0.0.1:9077";
+/// Optional, off by default (29 Nov 2026). A second `oracle-p2p serve` holds one connection to a
+/// mining pool's node, opened from a separate public address of the server (`--bind`), never the
+/// one our own node uses. The same refresh job goes to it as to our node, when this flag file
+/// exists (and `REFRESH_FLAG` too). Why: measured on 29 Nov, in 4 of 13 lost races our refresh was
+/// in our node first and the miner still took another one; our node relays our refresh only once
+/// it has applied block L−1 itself, and a pool's node may apply it earlier. Datapoints never go
+/// this way. Relative to the oracle's working directory.
+const POOL_FLAG: &str = "p2p-pool.on";
+const POOL_CONTROL: &str = "127.0.0.1:9078";
+/// The pool copy waits at most this long (our own node keeps `REFRESH_TIMING`).
+const POOL_DEADLINE_MS: u64 = 3000;
+
+/// Header id of the block the L−1 check read (`NodeApi::block_boxes_at`), by height.
+/// 29 Nov 2026, review: the pool node may not have block L−1 yet when our refresh is ready. A node without that header requests our tx at once and validates it against the state
+/// before it: an invalid refresh, a penalty and a 4 h "invalidated" mark on its id. So the pool
+/// copy carries `have_header_id`: oracle-p2p asks the pool node for this header first and
+/// announces our tx only once the node has it.
+static CHECKED_HEADER: std::sync::Mutex<Option<(u64, String)>> = std::sync::Mutex::new(None);
+
+pub(crate) fn note_checked_header(height: u64, header_id: &str) {
+    *CHECKED_HEADER.lock().unwrap() = Some((height, header_id.to_string()));
+}
+
+fn pool_client() -> Option<&'static reqwest::blocking::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::blocking::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .connect_timeout(Duration::from_millis(300))
+                .timeout(Duration::from_millis(800))
+                .build()
+                .ok()
+        })
+        .as_ref()
+}
+
+/// The header of the current tip: the one the check read, else one GET to our node. `None`
+/// (unknown, or two headers at that height) = no pool copy this time.
+fn header_for_pool() -> Option<String> {
+    let tip = crate::height_watch::current_tip()?;
+    if let Some((height, id)) = CHECKED_HEADER.lock().unwrap().clone() {
+        if height == tip {
+            return Some(id);
+        }
+    }
+    let url = format!(
+        "{}/blocks/at/{tip}",
+        crate::oracle_config::ORACLE_CONFIG.node_url.as_str().trim_end_matches('/')
+    );
+    let text = pool_client()?.get(url).send().ok()?.text().ok()?;
+    let ids: Vec<String> = serde_json::from_str(&text).ok()?;
+    (ids.len() == 1).then(|| ids[0].clone())
+}
+
+/// The pool job: the same tx bytes, announced only once the pool node has `header_id`, served
+/// once, given up after `POOL_DEADLINE_MS`.
+fn pool_job(body: &str, header_id: &str) -> Option<String> {
+    let mut job: serde_json::Value = serde_json::from_str(body).ok()?;
+    let fields = job.as_object_mut()?;
+    fields.insert("have_header_id".to_string(), header_id.into());
+    fields.insert("deadline_ms".to_string(), POOL_DEADLINE_MS.into());
+    fields.insert("max_serves".to_string(), 1.into());
+    // 20 ms Invs only for the first 500 ms after the node has the header, then every 200 ms:
+    // a third party's node logs every Inv it cannot use.
+    fields.insert("resend_slow_after_ms".to_string(), 500.into());
+    Some(job.to_string())
+}
 /// The whole wait in the main loop. A datapoint is not in a race; our node answers in tens of ms.
 const WAIT: Duration = Duration::from_millis(1500);
 
@@ -93,7 +160,7 @@ pub(crate) fn push_datapoint(tx: &Transaction) -> PushOutcome {
     }
     let started = Instant::now();
     let tx_id = tx.id().to_string();
-    let (outcome, _) = push(&tx_id, tx, DATAPOINT_TIMING);
+    let (outcome, _) = push(&tx_id, tx, DATAPOINT_TIMING, false);
     let ms = started.elapsed().as_millis();
     match &outcome {
         PushOutcome::Accepted => log::info!("Datapoint p2p: accepted by our node in {ms} ms: tx={tx_id}"),
@@ -173,6 +240,8 @@ pub(crate) fn push_refresh_now(tx_id: &str, tx_json: &str) {
     let spawned = std::thread::Builder::new()
         .name("refresh-p2p".to_string())
         .spawn(move || {
+            // Off the caller's thread: the REST post follows the caller at once.
+            send_pool_copy(&tx_id, &body, started);
             let (outcome, reply) = wait_reply(&socket, REFRESH_TIMING.wait);
             log_refresh_outcome(&tx_id, started, outcome, &reply);
         });
@@ -187,6 +256,45 @@ fn log_refresh_outcome(tx_id: &str, started: Instant, outcome: PushOutcome, repl
         PushOutcome::Accepted => log::info!("Refresh p2p: accepted by our node in {ms} ms: tx={tx_id} {reply}"),
         PushOutcome::NotAccepted(why) => log::info!("Refresh p2p: not accepted in {ms} ms: tx={tx_id} {why}"),
         PushOutcome::Off => {}
+    }
+}
+
+/// The same refresh to the pool service (stage 4), if switched on, as a `pool_job` (see
+/// `CHECKED_HEADER`). Runs on a thread of its own; the caller only spawns it.
+fn send_pool_copy(tx_id: &str, body: &str, started: Instant) {
+    if !std::path::Path::new(POOL_FLAG).exists() {
+        return;
+    }
+    let tx_id = tx_id.to_string();
+    let body = body.to_string();
+    let spawned = std::thread::Builder::new()
+        .name("refresh-p2p-pool".to_string())
+        .spawn(move || {
+            let Some(header_id) = header_for_pool() else {
+                log::info!("Refresh p2p pool: header of the tip unknown, not handed over: tx={tx_id}");
+                return;
+            };
+            let Some(job) = pool_job(&body, &header_id) else {
+                log::info!("Refresh p2p pool: job not built, not handed over: tx={tx_id}");
+                return;
+            };
+            let socket = match send_job_to(&job, POOL_CONTROL) {
+                Ok(socket) => socket,
+                Err(why) => {
+                    log::info!("Refresh p2p pool: not handed over: tx={tx_id} {why}");
+                    return;
+                }
+            };
+            let (outcome, reply) = wait_reply(&socket, Duration::from_millis(POOL_DEADLINE_MS + 1500));
+            let ms = started.elapsed().as_millis();
+            match outcome {
+                PushOutcome::Accepted => log::info!("Refresh p2p pool: accepted by the pool node in {ms} ms: tx={tx_id} {reply}"),
+                PushOutcome::NotAccepted(why) => log::info!("Refresh p2p pool: not accepted in {ms} ms: tx={tx_id} {why}"),
+                PushOutcome::Off => {}
+            }
+        });
+    if let Err(err) = spawned {
+        log::warn!("Refresh p2p pool: thread failed: {err}");
     }
 }
 
@@ -213,7 +321,7 @@ fn push_refresh_json_thread(tx_id: &str, tx_json: &str) {
                 log::warn!("Refresh p2p: id mismatch, not pushed: tx={tx_id}");
                 return;
             }
-            let (outcome, reply) = push(&tx_id, &tx, REFRESH_TIMING);
+            let (outcome, reply) = push(&tx_id, &tx, REFRESH_TIMING, true);
             log_refresh_outcome(&tx_id, started, outcome, &reply);
         });
     if let Err(err) = spawned {
@@ -222,7 +330,8 @@ fn push_refresh_json_thread(tx_id: &str, tx_json: &str) {
 }
 
 /// The outcome and the last reply line of the service.
-fn push(tx_id: &str, tx: &Transaction, timing: Timing) -> (PushOutcome, String) {
+/// `to_pool`: refreshes only; a datapoint never goes to the pool service.
+fn push(tx_id: &str, tx: &Transaction, timing: Timing, to_pool: bool) -> (PushOutcome, String) {
     let bytes = match tx.sigma_serialize_bytes() {
         Ok(b) => b,
         Err(err) => return (PushOutcome::NotAccepted(format!("serialize: {err}")), String::new()),
@@ -236,14 +345,21 @@ fn push(tx_id: &str, tx: &Transaction, timing: Timing) -> (PushOutcome, String) 
         Ok(socket) => socket,
         Err(why) => return (PushOutcome::NotAccepted(why), String::new()),
     };
+    if to_pool {
+        send_pool_copy(tx_id, &body, Instant::now());
+    }
     wait_reply(&socket, timing.wait)
 }
 
 /// One job datagram to the service; the socket stays open for its answers.
 fn send_job(body: &str) -> Result<UdpSocket, String> {
+    send_job_to(body, CONTROL)
+}
+
+fn send_job_to(body: &str, control: &str) -> Result<UdpSocket, String> {
     let socket = UdpSocket::bind("127.0.0.1:0").map_err(|err| format!("bind: {err}"))?;
     socket
-        .send_to(body.as_bytes(), CONTROL)
+        .send_to(body.as_bytes(), control)
         .map_err(|err| format!("send: {err}"))?;
     Ok(socket)
 }
@@ -322,4 +438,19 @@ mod tests {
         assert!(refresh["deadline_ms"].as_u64().unwrap() < REFRESH_TIMING.wait.as_millis() as u64);
         assert!(refresh.get("after_header_id").is_none(), "refresh: sent only after the L−1 check");
     }
+
+    #[test]
+    fn pool_job_asks_for_the_header_and_serves_once() {
+        let body = super::job_json_with(&"ab".repeat(32), &[1, 2, 3], super::REFRESH_TIMING);
+        let job: serde_json::Value = serde_json::from_str(&super::pool_job(&body, &"cd".repeat(32)).unwrap()).unwrap();
+        assert_eq!(job["have_header_id"], "cd".repeat(32));
+        assert_eq!(job["max_serves"], 1);
+        assert_eq!(job["deadline_ms"], super::POOL_DEADLINE_MS);
+        assert_eq!(job["tx_bytes_hex"], "010203");
+        assert_eq!(job["tx_id"], "ab".repeat(32));
+        assert!(job.get("after_header_id").is_none());
+        assert_eq!(job["resend_slow_after_ms"], 500);
+    }
+
 }
+

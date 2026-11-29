@@ -58,7 +58,7 @@ so its refresh can only go into block L+1. By then the epoch has usually been co
    proved for height L (`BORN_ONE_BELOW_INCLUSION` in
    [`refresh.rs`](core/src/pool_commands/refresh.rs)). With creation height L, a node that has
    not finished block L−1 would reject the transaction outright.
-5. **Send at once**, three ways in parallel. See the next sections.
+5. **Send at once**, three ways in parallel, plus an optional fourth. See the next sections.
 
 ## Fair-play rules
 
@@ -104,6 +104,15 @@ So the signed refresh goes out three ways at once
 - **REST to the node's peers.** The `restApiUrl`s from `/peers/connected` are kept warm by a
   background thread. Each peer gets the same bytes on its own thread, again every 25 ms while it
   is a block behind. A peer that failed its last two probes is skipped.
+- **P2P to a mining pool's node** (optional, off by default). Our node relays a refresh only
+  once it has applied block L−1 itself, and a pool's node may apply it sooner. A second
+  oracle-p2p service holds one connection to such a node from a separate public address of the
+  server, never the one our node uses, and gets the same job when the file `p2p-pool.on`
+  exists. The job carries the header id of block L−1: the service asks the pool's node for that
+  header and announces the refresh only once the node has it, because a node without that block
+  would count the refresh as invalid and penalize the sender. The refresh is served once, and the
+  job ends after 3 s. In our first measurement (29 Nov 2026) the pool's node had applied block
+  L−1 about 50 ms before ours.
 
 Nothing leaves before the check. After it, the same signed bytes go everywhere, so there is
 one id everywhere, and repeated posts at the same tip never sign a new transaction.
@@ -161,6 +170,13 @@ oracle-p2p serve --peer 127.0.0.1:9030 --control 127.0.0.1:9077 --arm --quiet
 touch p2p-datapoint.on p2p-refresh.on      # rm to switch off; no restart needed
 ```
 
+```sh
+# optional: a mining pool's node, from a second public address of the server
+oracle-p2p serve --peer <pool node>:9030 --allow-remote --bind <second address> \
+  --control 127.0.0.1:9078 --require-have-header --quiet      # add --arm after a dry run
+touch p2p-pool.on
+```
+
 Without `ORACLE_NODE_LOG` the tip comes from `/info` and the header poll alone. Without the flag
 files and the service, everything goes through REST as before.
 
@@ -173,7 +189,7 @@ files and the service, everything goes through REST as before.
 | [`core/src/main.rs`](core/src/main.rs) | The loop, the early submit, `realign_prepared` and the fair-play constants |
 | [`core/src/pool_commands/refresh.rs`](core/src/pool_commands/refresh.rs) | Which prices a refresh may use, outputs born at L−1 |
 | [`core/src/node_interface/refresh_broadcast.rs`](core/src/node_interface/refresh_broadcast.rs) | REST to our node and to its peers, retries, warm peer list |
-| [`core/src/p2p_push.rs`](core/src/p2p_push.rs) | Hand-off to oracle-p2p, flag files |
+| [`core/src/p2p_push.rs`](core/src/p2p_push.rs) | Hand-off to oracle-p2p, flag files, the copy for a pool's node |
 | [`core/src/state.rs`](core/src/state.rs) | When a datapoint or a refresh is due |
 | [`core/src/inflight_price.rs`](core/src/inflight_price.rs) | One datapoint in flight, no fee bumps |
 | [`core/src/mempool_oracle.rs`](core/src/mempool_oracle.rs) | Pool prices in the mempool: the L−2 watch, our own price after a restart |
