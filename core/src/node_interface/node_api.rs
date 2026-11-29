@@ -107,10 +107,13 @@ impl NodeApiTrait for NodeApi {
     }
 
     fn mempool_boxes(&self) -> (Vec<ErgoBox>, Vec<String>) {
-        let json = match self
-            .node
-            .parse_response_to_json(self.node.send_get_req("/transactions/unconfirmed"))
-        {
+        // 29 Nov 2026: without `limit` the node returns only the first 50 txs of its mempool, so
+        // at busy times the L−2 guess could miss prices and the spent check could miss spends.
+        // One request for the whole pool: one snapshot, no tx lost or doubled between pages.
+        let json = match self.node.parse_response_to_json(
+            self.node
+                .send_get_req(&format!("/transactions/unconfirmed?limit={MEMPOOL_READ_LIMIT}")),
+        ) {
             Ok(json) => json,
             Err(_) => return (Vec::new(), Vec::new()),
         };
@@ -169,6 +172,9 @@ impl NodeApiTrait for NodeApi {
         self.sign_and_submit_transaction(transaction_context)
     }
 }
+
+/// More than a node's mempool holds (the reference node keeps 1000 by default).
+const MEMPOOL_READ_LIMIT: u32 = 5000;
 
 pub struct NodeApi {
     pub node: NodeInterface,
