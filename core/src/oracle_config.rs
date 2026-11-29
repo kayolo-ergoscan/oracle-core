@@ -31,6 +31,12 @@ pub const DEFAULT_ORACLE_CONFIG_FILE_NAME: &str = "oracle_config.yaml";
 pub struct OracleConfig {
     pub node_url: Url,
     pub base_fee: u64,
+    /// Fee for a datapoint post. Absent → `base_fee`.
+    #[serde(default)]
+    pub datapoint_fee: Option<u64>,
+    /// Fee for a pool refresh. Absent → `base_fee`.
+    #[serde(default)]
+    pub refresh_fee: Option<u64>,
     pub log_level: Option<LevelFilter>,
     pub core_api_port: u16,
     oracle_network: String,
@@ -269,6 +275,8 @@ impl Default for OracleConfig {
             core_api_port: 9010,
             data_point_source_custom_script: None,
             base_fee: *tx_builder::SUGGESTED_TX_FEE().as_u64(),
+            datapoint_fee: None,
+            refresh_fee: None,
             log_level: LevelFilter::Info.into(),
             node_url: Url::parse("http://127.0.0.1:9053").unwrap(),
             explorer_url: Some(default_explorer_api_url(network_prefix)),
@@ -284,5 +292,15 @@ lazy_static! {
     pub static ref BASE_FEE: BoxValue = ORACLE_CONFIG_OPT
         .as_ref()
         .map(|c| BoxValue::try_from(c.base_fee).unwrap())
+        .unwrap_or_else(|_| SUGGESTED_TX_FEE());
+    /// Datapoint post fee. Falls back to `base_fee`, then the suggested tx fee.
+    pub static ref DATAPOINT_FEE: BoxValue = ORACLE_CONFIG_OPT
+        .as_ref()
+        .map(|c| BoxValue::try_from(c.datapoint_fee.unwrap_or(c.base_fee)).unwrap())
+        .unwrap_or_else(|_| SUGGESTED_TX_FEE());
+    /// Refresh fee. Falls back to `base_fee`, then the suggested tx fee.
+    pub static ref REFRESH_FEE: BoxValue = ORACLE_CONFIG_OPT
+        .as_ref()
+        .map(|c| BoxValue::try_from(c.refresh_fee.unwrap_or(c.base_fee)).unwrap())
         .unwrap_or_else(|_| SUGGESTED_TX_FEE());
 }

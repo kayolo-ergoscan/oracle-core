@@ -1,0 +1,309 @@
+//! Unsigned refresh built on the block before it can be submitted.
+//! The loop that sees L−1 only signs and posts this tx.
+
+use std::sync::Mutex;
+
+use crate::actions::RefreshAction;
+use crate::box_kind::PostedOracleBox;
+
+struct Prepared {
+    pool_creation: u64,
+    /// Tip at which this tx may be signed. Inclusion is this tip + 1.
+    sign_at_tip: u64,
+    action: RefreshAction,
+    /// Every posted box the build saw (before the deviation filter) and which of them were
+    /// still only in the mempool on L−2. Block L−1 decides which of those are real.
+    candidates: Vec<PostedOracleBox>,
+    mempool_ids: Vec<String>,
+    /// Set once the set was checked against block `sign_at_tip`.
+    aligned: bool,
+    /// Signed on L−2 for inclusion L, before that header exists.
+    early_json: Option<(String, String)>,
+    /// Signed bytes for `sign_at_tip`. Reused until the tip changes.
+    signed_json: Option<(String, String)>,
+}
+
+static PREPARED: Mutex<Option<Prepared>> = Mutex::new(None);
+
+pub(crate) fn store(
+    pool_creation: u64,
+    sign_at_tip: u64,
+    action: RefreshAction,
+    candidates: Vec<PostedOracleBox>,
+    mempool_ids: Vec<String>,
+) {
+    let inputs = action.transaction_context.spending_tx.inputs.len();
+    log::info!(
+        "Refresh prepared: pool={pool_creation} sign_at_tip={sign_at_tip} inclusion={} inputs={inputs} mempool_prices={}",
+        sign_at_tip.saturating_add(1),
+        mempool_ids.len()
+    );
+    *PREPARED.lock().unwrap() = Some(Prepared {
+        pool_creation,
+        sign_at_tip,
+        action,
+        candidates,
+        mempool_ids,
+        aligned: false,
+        early_json: None,
+        signed_json: None::<(String, String)>,
+    });
+}
+
+/// Candidates and mempool ids for the block check, once per prepared tx.
+pub(crate) fn unaligned(sign_at: u64) -> Option<(Vec<PostedOracleBox>, Vec<String>)> {
+    let slot = PREPARED.lock().unwrap();
+    let prepared = slot.as_ref()?;
+    if prepared.sign_at_tip != sign_at || prepared.aligned {
+        return None;
+    }
+    Some((prepared.candidates.clone(), prepared.mempool_ids.clone()))
+}
+
+/// The block agreed with the prepared set: keep the signed bytes.
+pub(crate) fn mark_aligned(sign_at: u64) {
+    let mut slot = PREPARED.lock().unwrap();
+    if let Some(prepared) = slot.as_mut() {
+        if prepared.sign_at_tip == sign_at {
+            prepared.aligned = true;
+        }
+    }
+}
+
+/// The block disagreed: the rebuilt tx and its signed bytes replace the guess.
+/// Later tries at this tip post these same bytes (a new signature would be a new id).
+pub(crate) fn replace_aligned(sign_at: u64, action: RefreshAction, tx_id: String, json: String) {
+    let mut slot = PREPARED.lock().unwrap();
+    if let Some(prepared) = slot.as_mut() {
+        if prepared.sign_at_tip == sign_at {
+            prepared.action = action;
+            prepared.mempool_ids.clear();
+            prepared.aligned = true;
+            prepared.early_json = Some((tx_id, json));
+            prepared.signed_json = None;
+        }
+    }
+}
+
+pub(crate) fn ready(pool_creation: u64) -> bool {
+    PREPARED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|p| p.pool_creation == pool_creation)
+}
+
+/// Drop a tx built for a pool box that is no longer current.
+pub(crate) fn clear_other_pool(pool_creation: u64) {
+    let mut slot = PREPARED.lock().unwrap();
+    if slot
+        .as_ref()
+        .is_some_and(|p| p.pool_creation != pool_creation)
+    {
+        *slot = None;
+    }
+}
+
+/// True while the chain is still the block before `sign_at_tip`.
+pub(crate) fn waiting(tip: u64) -> bool {
+    PREPARED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|p| p.sign_at_tip == tip.saturating_add(1))
+}
+
+pub(crate) fn awaiting_sign(tip: u64) -> bool {
+    PREPARED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|p| p.sign_at_tip == tip)
+}
+
+pub(crate) fn cloned_for_sign(tip: u64) -> Option<RefreshAction> {
+    let slot = PREPARED.lock().unwrap();
+    let prepared = slot.as_ref()?;
+    if prepared.sign_at_tip != tip {
+        return None;
+    }
+    Some(RefreshAction {
+        transaction_context: prepared.action.transaction_context.clone(),
+    })
+}
+
+pub(crate) fn clear() {
+    *PREPARED.lock().unwrap() = None;
+}
+
+pub(crate) fn has_signed(tip: u64) -> bool {
+    PREPARED.lock().unwrap().as_ref().is_some_and(|p| {
+        p.sign_at_tip == tip && p.signed_json.is_some()
+    })
+}
+
+/// `(tx id, json)` for this tip, if this header was already signed.
+pub(crate) fn signed_json(tip: u64) -> Option<(String, String)> {
+    let slot = PREPARED.lock().unwrap();
+    let prepared = slot.as_ref()?;
+    if prepared.sign_at_tip != tip {
+        return None;
+    }
+    prepared.signed_json.clone()
+}
+
+/// Unsigned tx while the tip is still L−2 and the early signature is missing.
+pub(crate) fn unsigned_for_early(tip: u64) -> Option<(u64, RefreshAction)> {
+    let slot = PREPARED.lock().unwrap();
+    let prepared = slot.as_ref()?;
+    if prepared.sign_at_tip != tip.saturating_add(1) || prepared.early_json.is_some() {
+        return None;
+    }
+    Some((
+        prepared.sign_at_tip,
+        RefreshAction {
+            transaction_context: prepared.action.transaction_context.clone(),
+        },
+    ))
+}
+
+pub(crate) fn early_json(sign_at: u64) -> Option<(String, String)> {
+    let slot = PREPARED.lock().unwrap();
+    let prepared = slot.as_ref()?;
+    if prepared.sign_at_tip != sign_at {
+        return None;
+    }
+    prepared.early_json.clone()
+}
+
+pub(crate) fn remember_early(sign_at: u64, tx_id: String, json: String) {
+    let mut slot = PREPARED.lock().unwrap();
+    let Some(prepared) = slot.as_mut() else {
+        return;
+    };
+    if prepared.sign_at_tip == sign_at {
+        prepared.early_json = Some((tx_id, json));
+    }
+}
+
+pub(crate) fn clear_early(sign_at: u64) {
+    let mut slot = PREPARED.lock().unwrap();
+    let Some(prepared) = slot.as_mut() else {
+        return;
+    };
+    if prepared.sign_at_tip == sign_at {
+        prepared.early_json = None;
+    }
+}
+
+pub(crate) fn remember_signed(tip: u64, tx_id: String, json: String) {
+    let mut slot = PREPARED.lock().unwrap();
+    let Some(prepared) = slot.as_mut() else {
+        return;
+    };
+    if prepared.sign_at_tip == tip {
+        prepared.signed_json = Some((tx_id, json));
+    }
+}
+
+/// What a collector who builds after block L−1 sees, given what we guessed on L−2.
+/// - a confirmed candidate stays unless block L−1 spent it;
+/// - a candidate that was only in the mempool stays only if block L−1 created it;
+/// - a price box created by block L−1 that we did not have is added (`output_usable`:
+///   it is a posted box of this pool, this epoch, young enough).
+/// Returns indices into `candidate_ids` to keep and into `output_ids` to add.
+pub(crate) fn plan_alignment(
+    candidate_ids: &[String],
+    mempool_ids: &[String],
+    output_ids: &[String],
+    output_usable: &[bool],
+    spent_ids: &[String],
+) -> (Vec<usize>, Vec<usize>) {
+    use std::collections::HashSet;
+    let outputs: HashSet<&str> = output_ids.iter().map(String::as_str).collect();
+    let spent: HashSet<&str> = spent_ids.iter().map(String::as_str).collect();
+    let mempool: HashSet<&str> = mempool_ids.iter().map(String::as_str).collect();
+    let keep: Vec<usize> = candidate_ids
+        .iter()
+        .enumerate()
+        .filter(|(_, id)| {
+            let id = id.as_str();
+            !spent.contains(id) && (!mempool.contains(id) || outputs.contains(id))
+        })
+        .map(|(i, _)| i)
+        .collect();
+    let have: HashSet<&str> = candidate_ids.iter().map(String::as_str).collect();
+    let add: Vec<usize> = output_ids
+        .iter()
+        .enumerate()
+        .filter(|(i, id)| {
+            output_usable.get(*i).copied().unwrap_or(false)
+                && !have.contains(id.as_str())
+                && !spent.contains(id.as_str())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    (keep, add)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_alignment;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn mempool_price_that_missed_the_block_is_dropped() {
+        // a, b confirmed before; m1 made it into L−1, m2 did not.
+        let (keep, add) = plan_alignment(
+            &s(&["a", "b", "m1", "m2"]),
+            &s(&["m1", "m2"]),
+            &s(&["m1", "x"]),
+            &[true, false],
+            &s(&[]),
+        );
+        assert_eq!(keep, vec![0, 1, 2]);
+        assert!(add.is_empty());
+    }
+
+    #[test]
+    fn price_confirmed_in_the_block_but_unseen_on_l2_is_added() {
+        let (keep, add) = plan_alignment(
+            &s(&["a", "b"]),
+            &s(&[]),
+            &s(&["n1", "junk", "n2"]),
+            &[true, false, true],
+            &s(&[]),
+        );
+        assert_eq!(keep, vec![0, 1]);
+        assert_eq!(add, vec![0, 2]);
+    }
+
+    #[test]
+    fn confirmed_price_spent_in_the_block_is_dropped_and_its_repost_added() {
+        let (keep, add) = plan_alignment(
+            &s(&["a", "b"]),
+            &s(&[]),
+            &s(&["b2"]),
+            &[true],
+            &s(&["b"]),
+        );
+        assert_eq!(keep, vec![0]);
+        assert_eq!(add, vec![0]);
+    }
+
+    #[test]
+    fn nothing_changes_when_every_guess_landed() {
+        let (keep, add) = plan_alignment(
+            &s(&["a", "m1"]),
+            &s(&["m1"]),
+            &s(&["m1"]),
+            &[true],
+            &s(&[]),
+        );
+        assert_eq!(keep, vec![0, 1]);
+        assert!(add.is_empty());
+    }
+}

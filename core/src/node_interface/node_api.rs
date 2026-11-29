@@ -1,5 +1,7 @@
 use crate::oracle_config::ORACLE_CONFIG;
 use ergo_lib::chain::ergo_state_context::ErgoStateContext;
+use ergo_lib::ergo_chain_types::Header;
+use ergo_lib::ergo_chain_types::PreHeader;
 use ergo_lib::chain::transaction::unsigned::UnsignedTransaction;
 use ergo_lib::chain::transaction::{Transaction, TxId};
 use ergo_lib::ergotree_ir::chain::ergo_box::box_value::BoxValue;
@@ -31,10 +33,22 @@ pub trait NodeApiTrait {
         target_tokens: Vec<Token>,
     ) -> Result<Vec<ErgoBox>, BoxSelectorError>;
 
+    /// Every unspent box at `address`, in node order. No selection.
+    fn list_unspent_boxes(
+        &self,
+        address: &P2PKAddressString,
+    ) -> Result<Vec<ErgoBox>, BoxSelectorError>;
+
     fn get_unspent_boxes_by_token_id(
         &self,
         token_id: &TokenId,
     ) -> Result<Vec<ErgoBox>, NodeApiError>;
+
+    /// Outputs sitting in the mempool, and the box ids those txs spend.
+    /// Empty when the node cannot be read. Confirmed-only callers stay unchanged.
+    fn mempool_boxes(&self) -> (Vec<ErgoBox>, Vec<String>) {
+        (Vec::new(), Vec::new())
+    }
 
     fn get_state_context(&self) -> Result<ErgoStateContext, NodeApiError>;
 
@@ -78,11 +92,55 @@ impl NodeApiTrait for NodeApi {
         self.get_unspent_boxes_by_address(address, target_balance, target_tokens)
     }
 
+    fn list_unspent_boxes(
+        &self,
+        address: &P2PKAddressString,
+    ) -> Result<Vec<ErgoBox>, BoxSelectorError> {
+        self.list_unspent_boxes(address)
+    }
+
     fn get_unspent_boxes_by_token_id(
         &self,
         token_id: &TokenId,
     ) -> Result<Vec<ErgoBox>, NodeApiError> {
         self.get_all_unspent_boxes_by_token_id(token_id)
+    }
+
+    fn mempool_boxes(&self) -> (Vec<ErgoBox>, Vec<String>) {
+        let json = match self
+            .node
+            .parse_response_to_json(self.node.send_get_req("/transactions/unconfirmed"))
+        {
+            Ok(json) => json,
+            Err(_) => return (Vec::new(), Vec::new()),
+        };
+        let mut spent = Vec::new();
+        let mut outputs = Vec::new();
+        for i in 0.. {
+            let tx = &json[i];
+            if tx.is_null() {
+                break;
+            }
+            for j in 0.. {
+                let inp = &tx["inputs"][j];
+                if inp.is_null() {
+                    break;
+                }
+                if let Some(id) = inp["boxId"].as_str() {
+                    spent.push(id.to_string());
+                }
+            }
+            for j in 0.. {
+                let out = &tx["outputs"][j];
+                if out.is_null() {
+                    break;
+                }
+                if let Ok(ergo_box) = serde_json::from_str::<ErgoBox>(&out.dump()) {
+                    outputs.push(ergo_box);
+                }
+            }
+        }
+        (outputs, spent)
     }
 
     fn get_state_context(&self) -> Result<ErgoStateContext, NodeApiError> {
@@ -123,6 +181,68 @@ impl NodeApi {
     }
 
     /// Get unspent boxes by address with token filter option
+    /// Output boxes and spent box ids of the one block the node has at `height`.
+    /// `None` when there is no single block there or the answer is unreadable: the caller
+    /// then keeps what it had. Two plain GETs to the local node, no index involved.
+    pub fn block_boxes_at(&self, height: u64) -> Option<(Vec<ErgoBox>, Vec<String>)> {
+        let ids = self
+            .node
+            .parse_response_to_json(self.node.send_get_req(format!("/blocks/at/{height}").as_str()))
+            .ok()?;
+        let header_id = if ids.len() == 1 {
+            ids[0].as_str()?.to_string()
+        } else {
+            // Two headers at this height (a short fork): take the one on the best chain.
+            let best = self
+                .node
+                .parse_response_to_json(self.node.send_get_req("/blocks/lastHeaders/1"))
+                .ok()?;
+            let best = &best[0];
+            if best["height"].as_u64()? != height {
+                return None;
+            }
+            best["id"].as_str()?.to_string()
+        };
+        let json = self
+            .node
+            .parse_response_to_json(
+                self.node
+                    .send_get_req(format!("/blocks/{header_id}/transactions").as_str()),
+            )
+            .ok()?;
+        let txs = &json["transactions"];
+        if txs.is_null() {
+            return None;
+        }
+        let mut spent = Vec::new();
+        let mut outputs = Vec::new();
+        for i in 0.. {
+            let tx = &txs[i];
+            if tx.is_null() {
+                break;
+            }
+            for j in 0.. {
+                let inp = &tx["inputs"][j];
+                if inp.is_null() {
+                    break;
+                }
+                if let Some(id) = inp["boxId"].as_str() {
+                    spent.push(id.to_string());
+                }
+            }
+            for j in 0.. {
+                let out = &tx["outputs"][j];
+                if out.is_null() {
+                    break;
+                }
+                if let Ok(ergo_box) = serde_json::from_str::<ErgoBox>(&out.dump()) {
+                    outputs.push(ergo_box);
+                }
+            }
+        }
+        Some((outputs, spent))
+    }
+
     pub fn get_unspent_boxes_by_address_with_token_filter_option(
         &self,
         address: &P2PKAddressString,
@@ -174,7 +294,16 @@ impl NodeApi {
             }
         }
         log::trace!("get_unspent_boxes_by_address_with_token_filter_option for address: {:#?} and found {:#?} boxes", address, unspent_boxes.len());
-        Ok(selection.unwrap()?.boxes.to_vec())
+        // No page at all: the node answered with an error or an empty list (e.g. right after a
+        // block, before its index has the new boxes). Stock code unwrapped None here and the
+        // whole process exited. An error skips this turn; the loop asks again on the next tick.
+        match selection {
+            Some(selection) => Ok(selection?.boxes.to_vec()),
+            None => {
+                log::warn!("No unspent boxes from the node for {address}, skipping this turn");
+                Err(BoxSelectorError::NotEnoughCoins(*target_balance.as_u64()))
+            }
+        }
     }
 
     /// Get unspent boxes by address
@@ -218,7 +347,41 @@ impl NodeApi {
             address,
             unspent_boxes.len()
         );
-        Ok(selection.unwrap()?.boxes.to_vec())
+        // No page at all: the node answered with an error or an empty list (e.g. right after a
+        // block, before its index has the new boxes). Stock code unwrapped None here and the
+        // whole process exited. An error skips this turn; the loop asks again on the next tick.
+        match selection {
+            Some(selection) => Ok(selection?.boxes.to_vec()),
+            None => {
+                log::warn!("No unspent boxes from the node for {address}, skipping this turn");
+                Err(BoxSelectorError::NotEnoughCoins(*target_balance.as_u64()))
+            }
+        }
+    }
+
+    fn list_unspent_boxes(
+        &self,
+        address: &P2PKAddressString,
+    ) -> Result<Vec<ErgoBox>, BoxSelectorError> {
+        let page = 100u64;
+        let mut all = Vec::new();
+        let mut offset = 0u64;
+        loop {
+            let batch = match self.node.unspent_boxes_by_address(address, offset, page) {
+                Ok(batch) => batch,
+                Err(_) => break,
+            };
+            if batch.is_empty() {
+                break;
+            }
+            let n = batch.len() as u64;
+            all.extend(batch);
+            if n < page {
+                break;
+            }
+            offset += n;
+        }
+        Ok(all)
     }
 
     /// Get unspent boxes by token id
@@ -241,6 +404,16 @@ impl NodeApi {
                 unspent_boxes.append(&mut boxes_clone);
                 offset += default_limit;
             } else {
+                // 16 Nov 2026: this error used to vanish into a short list. One refresh build
+                // saw no confirmed prices while three were in the chain; say so in the log.
+                if let Err(err) = &boxes {
+                    let id: String = (*token_id).into();
+                    log::warn!(
+                        "Index read failed for token {}… at offset {offset}, {} boxes so far: {err}",
+                        id.get(..8).unwrap_or(&id),
+                        unspent_boxes.len()
+                    );
+                }
                 break;
             }
         }
@@ -304,6 +477,211 @@ impl NodeApi {
         self.submit_transaction(&tx)
     }
 
+    /// Datapoint only. Local node first. Peers get the same bytes afterwards
+    /// and a peer error does not undo the local accept. Refresh does not use this.
+    pub fn sign_submit_datapoint(
+        &self,
+        transaction_context: TransactionContext<UnsignedTransaction>,
+    ) -> Result<TxId, NodeApiError> {
+        let tx = self.sign_transaction(transaction_context)?;
+        // 29 Nov 2026, P2P: our node gets the bytes by P2P first (flag file on). REST as
+        // before right after; when P2P already delivered, the node answers "already in the mempool".
+        let p2p = crate::p2p_push::push_datapoint(&tx);
+        match self.submit_transaction(&tx) {
+            Ok(_) => {}
+            Err(err)
+                if p2p == crate::p2p_push::PushOutcome::Accepted
+                    && crate::node_interface::refresh_broadcast::tx_already_pooled(&format!(
+                        "{err:?}"
+                    )) => {}
+            Err(err) => return Err(err),
+        }
+        let tx_json = serde_json::to_string(&tx).unwrap_or_default();
+        if !tx_json.is_empty() {
+            crate::node_interface::refresh_broadcast::fanout_datapoint_to_peers(
+                ORACLE_CONFIG.node_url.as_str(),
+                &tx_json,
+            );
+        }
+        Ok(tx.id())
+    }
+
+    /// Sign a refresh as the next block will. `get_state_context` copies the last
+    /// header's height, so a script that is legal only at tip+1 reduces to false.
+    /// The mempool checks that same tx against tip+1. Datapoint publishes stay
+    /// on the unbumped context.
+    /// Headers cached for this tip, otherwise one request to the node.
+    fn context_for_sign(&self) -> Result<ErgoStateContext, NodeApiError> {
+        if let Some(tip) = crate::height_watch::current_tip() {
+            if let Some(body) = crate::height_watch::headers_body(tip) {
+                if let Some(ctx) = context_from_last_headers(&body) {
+                    if u64::from(ctx.pre_header.height) == tip {
+                        log::info!("Refresh sign from cached headers: tip={tip}");
+                        return Ok(ctx);
+                    }
+                }
+            }
+        }
+        self.get_state_context()
+    }
+
+    /// Sign for an exact inclusion height. Used on L−2 so the bytes are ready
+    /// for the legal block before that block's header exists.
+    pub fn sign_refresh_for_inclusion(
+        &self,
+        transaction_context: TransactionContext<UnsignedTransaction>,
+        inclusion: u32,
+    ) -> Result<(TxId, String), NodeApiError> {
+        self.sign_refresh(transaction_context, Some(inclusion))
+    }
+
+    /// Sign once for the next block. Does not talk to the mempool.
+    pub fn sign_refresh_for_next_block(
+        &self,
+        transaction_context: TransactionContext<UnsignedTransaction>,
+    ) -> Result<(TxId, String), NodeApiError> {
+        self.sign_refresh(transaction_context, None)
+    }
+
+    fn sign_refresh(
+        &self,
+        transaction_context: TransactionContext<UnsignedTransaction>,
+        inclusion: Option<u32>,
+    ) -> Result<(TxId, String), NodeApiError> {
+        let mut ctx = self.context_for_sign()?;
+        ctx.pre_header.height = inclusion.unwrap_or(ctx.pre_header.height.saturating_add(1));
+        let wallet = self.get_wallet()?;
+        let signed_tx = wallet
+            .sign_transaction(transaction_context, &ctx, None)
+            .map_err(|wallet_err| {
+                log::error!("Sign Transaction Failed: {}", wallet_err);
+                NodeApiError::WalletError(wallet_err)
+            })?;
+        let tx_json = serde_json::to_string(&signed_tx).map_err(|_| {
+            NodeApiError::Broadcast("failed to encode the signed refresh".to_string())
+        })?;
+        let tx_id = signed_tx.id();
+        log::info!(
+            "Refresh tx shape: inputs={} json={}",
+            signed_tx.inputs.len(),
+            tx_json.len()
+        );
+        Ok((tx_id, tx_json))
+    }
+
+    /// POST bytes that were already signed for this header.
+    pub fn post_refresh_json(&self, tx_id: &str, tx_json: &str) -> Result<(), NodeApiError> {
+        if refresh_post_held(tx_id) {
+            if refresh_seen_in_mempool(tx_id) {
+                refresh_post_clear(tx_id);
+                if let Some(tip) = crate::height_watch::current_tip() {
+                    crate::note_refresh_sent(tip);
+                }
+                return Ok(());
+            }
+            return Err(NodeApiError::Broadcast(
+                "submit still in flight, not posting again".to_string(),
+            ));
+        }
+        let local = ORACLE_CONFIG.node_url.as_str();
+        let outcomes = crate::node_interface::refresh_broadcast::broadcast_refresh_json(
+            local,
+            tx_id,
+            tx_json,
+        );
+        self.finish_refresh_post(tx_id, outcomes)
+    }
+
+    /// Same result as `post_refresh_json` after the HTTP call has already returned.
+    /// Used when that call ran on another thread.
+    pub fn finish_refresh_post(
+        &self,
+        tx_id: &str,
+        outcomes: Vec<crate::node_interface::refresh_broadcast::SubmitOutcome>,
+    ) -> Result<(), NodeApiError> {
+        let ok = outcomes.iter().filter(|row| row.ok).count();
+        log::info!(
+            "Refresh broadcast: tx={} ok={} fail={}",
+            tx_id,
+            ok,
+            outcomes.len().saturating_sub(ok)
+        );
+        if ok == 0 {
+            let detail = outcomes
+                .first()
+                .map(|row| row.detail.clone())
+                .unwrap_or_else(|| "no submit target".to_string());
+            if crate::node_interface::refresh_broadcast::tx_already_pooled(&detail) {
+                log::info!("Refresh already in mempool: tx={tx_id}");
+                refresh_post_clear(tx_id);
+                if let Some(tip) = crate::height_watch::current_tip() {
+                    crate::note_refresh_sent(tip);
+                }
+                return Ok(());
+            }
+            if crate::node_interface::refresh_broadcast::submit_in_flight(&detail) {
+                refresh_post_hold(tx_id);
+            }
+            return Err(NodeApiError::Broadcast(detail));
+        }
+        refresh_post_clear(tx_id);
+        if let Some(tip) = crate::height_watch::current_tip() {
+            crate::note_refresh_sent(tip);
+        }
+        Ok(())
+    }
+
+    /// Same bytes, local node only. Used while creationHeight is still ahead.
+    pub fn post_refresh_local(&self, tx_id: &str, tx_json: &str) -> Result<(), NodeApiError> {
+        if refresh_post_held(tx_id) {
+            if refresh_seen_in_mempool(tx_id) {
+                refresh_post_clear(tx_id);
+                if let Some(tip) = crate::height_watch::current_tip() {
+                    crate::note_refresh_sent(tip);
+                }
+                return Ok(());
+            }
+            return Err(NodeApiError::Broadcast(
+                "submit still in flight, not posting again".to_string(),
+            ));
+        }
+        let client = reqwest::blocking::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(1))
+            .timeout(std::time::Duration::from_secs(8))
+            .build()
+            .map_err(|err| NodeApiError::Broadcast(err.to_string()))?;
+        let outcome = crate::node_interface::refresh_broadcast::submit_local_refresh(
+            &client,
+            ORACLE_CONFIG.node_url.as_str(),
+            tx_json,
+        );
+        if outcome.ok
+            || crate::node_interface::refresh_broadcast::tx_already_pooled(&outcome.detail)
+        {
+            if !outcome.ok {
+                log::info!("Refresh already in mempool: tx={tx_id}");
+            }
+            refresh_post_clear(tx_id);
+            if let Some(tip) = crate::height_watch::current_tip() {
+                crate::note_refresh_sent(tip);
+            }
+            return Ok(());
+        }
+        if crate::node_interface::refresh_broadcast::submit_in_flight(&outcome.detail) {
+            refresh_post_hold(tx_id);
+        }
+        Err(NodeApiError::Broadcast(outcome.detail))
+    }
+
+    pub fn sign_and_submit_for_next_block(
+        &self,
+        transaction_context: TransactionContext<UnsignedTransaction>,
+    ) -> Result<TxId, NodeApiError> {
+        let (tx_id, tx_json) = self.sign_refresh_for_next_block(transaction_context)?;
+        self.post_refresh_json(&tx_id.to_string(), &tx_json)?;
+        Ok(tx_id)
+    }
+
     /// Waits for the indexer to sync. This function will block until the indexer is fully synced.
     pub fn wait_for_indexer_sync(&self) -> Result<(), NodeApiError> {
         let indexer_status = self.node.indexer_status()?;
@@ -321,10 +699,78 @@ impl NodeApi {
     }
 }
 
+fn context_from_last_headers(body: &str) -> Option<ErgoStateContext> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let arr = value.as_array()?;
+    let mut headers = Vec::with_capacity(arr.len());
+    for item in arr {
+        let header: Header = serde_json::from_str(&item.to_string()).ok()?;
+        headers.push(header);
+    }
+    if headers.len() != 10 {
+        return None;
+    }
+    // `/blocks/lastHeaders` comes back oldest-first. The state context wants
+    // the newest header in front. Same order as `NodeInterface::get_state_context`.
+    headers.reverse();
+    let ten: [Header; 10] = headers.try_into().ok()?;
+    let pre_header = PreHeader::from(ten[0].clone());
+    Some(ErgoStateContext::new(pre_header, ten))
+}
+
+const REFRESH_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
+
+struct RefreshHold {
+    tx_id: String,
+    since: std::time::Instant,
+}
+
+static REFRESH_POST_HOLD: std::sync::Mutex<Option<RefreshHold>> = std::sync::Mutex::new(None);
+
+fn refresh_post_hold(tx_id: &str) {
+    *REFRESH_POST_HOLD.lock().unwrap() = Some(RefreshHold {
+        tx_id: tx_id.to_string(),
+        since: std::time::Instant::now(),
+    });
+}
+
+fn refresh_post_clear(tx_id: &str) {
+    let mut hold = REFRESH_POST_HOLD.lock().unwrap();
+    if hold.as_ref().is_some_and(|row| row.tx_id == tx_id) {
+        *hold = None;
+    }
+}
+
+/// True while a timed-out submit of this tx must not be posted again.
+fn refresh_post_held(tx_id: &str) -> bool {
+    let hold = REFRESH_POST_HOLD.lock().unwrap();
+    hold.as_ref()
+        .is_some_and(|row| row.tx_id == tx_id && row.since.elapsed() < REFRESH_HOLD)
+}
+
+fn refresh_seen_in_mempool(tx_id: &str) -> bool {
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    else {
+        return false;
+    };
+    let url = format!(
+        "{}/transactions/unconfirmed/byTransactionId/{tx_id}",
+        ORACLE_CONFIG.node_url.as_str().trim_end_matches('/')
+    );
+    match client.get(url).send() {
+        Ok(resp) => resp.status().is_success(),
+        Err(_) => false,
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum NodeApiError {
     #[error("Node error: {0}")]
     NodeInterfaceError(#[from] NodeError),
     #[error("Wallet error: {0}")]
     WalletError(#[from] WalletError),
+    #[error("Refresh broadcast failed: {0}")]
+    Broadcast(String),
 }

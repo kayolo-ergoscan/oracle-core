@@ -63,10 +63,11 @@ fn execute_refresh_action(
     action: RefreshAction,
     node_api: &NodeApi,
 ) -> Result<(), ActionExecError> {
-    let tx_id = node_api.sign_and_submit_transaction(action.transaction_context)?;
+    let tx_id = node_api.sign_and_submit_for_next_block(action.transaction_context)?;
     let network_prefix = &ORACLE_CONFIG.get_network_prefix();
     log::info!(
-        "Refresh tx published. Check status: {}",
+        "Refresh tx published. tx={} status: {}",
+        tx_id,
         ergo_explorer_transaction_link(tx_id, *network_prefix)
     );
     Ok(())
@@ -76,7 +77,8 @@ fn execute_publish_datapoint_action(
     action: PublishDataPointAction,
     node_api: &NodeApi,
 ) -> Result<(), ActionExecError> {
-    let tx_id = node_api.sign_and_submit_transaction(action.transaction_context)?;
+    let tx_id = node_api.sign_submit_datapoint(action.transaction_context)?;
+    crate::inflight_price::note_signed_datapoint(tx_id.to_string());
     let network_prefix = &ORACLE_CONFIG.get_network_prefix();
     log::info!(
         "Datapoint tx published. Check status: {}",

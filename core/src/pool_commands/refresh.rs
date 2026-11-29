@@ -3,13 +3,14 @@ use crate::actions::RefreshAction;
 use crate::box_kind::make_collected_oracle_box_candidate;
 use crate::box_kind::make_pool_box_candidate;
 use crate::box_kind::make_refresh_box_candidate;
+use crate::box_kind::OracleBoxWrapper;
 use crate::box_kind::PoolBox;
 use crate::box_kind::PoolBoxWrapper;
 use crate::box_kind::PostedOracleBox;
 use crate::box_kind::RefreshBox;
 use crate::box_kind::RefreshBoxWrapper;
 use crate::node_interface::node_api::NodeApiTrait;
-use crate::oracle_config::BASE_FEE;
+use crate::oracle_config::REFRESH_FEE;
 use crate::oracle_state::BuybackBoxSource;
 use crate::oracle_state::DataSourceError;
 use crate::oracle_state::PoolBoxSource;
@@ -40,6 +41,39 @@ use crate::address_util::address_to_p2pk;
 use ergo_lib::wallet::signing::{TransactionContext, TxSigningError};
 use std::convert::TryInto;
 
+// Which prices a refresh build may use (16 Nov 2026: the same rule as the other collectors).
+// The main collectors of the USD and Gold pools never put a price that is still in the
+// mempool into their refresh: 0 of 185 refreshes in 2 days. So by default we do not either.
+// Only the L−2 prepare guesses with mempool prices (most of them land in block L−1); the
+// guess is checked against block L−1 before anything is sent (`realign` in main.rs).
+thread_local! {
+    static ADD_MEMPOOL_PRICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FIXED_BOXES: std::cell::RefCell<Option<Vec<PostedOracleBox>>> =
+        const { std::cell::RefCell::new(None) };
+    static LAST_CANDIDATES: std::cell::RefCell<Option<(Vec<PostedOracleBox>, Vec<String>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run one build that also takes mempool prices (the L−2 guess). Returns the build result and
+/// the candidate boxes it saw (before the deviation filter) with the ids taken from the mempool.
+pub(crate) fn with_mempool_prices<T>(
+    build: impl FnOnce() -> T,
+) -> (T, Option<(Vec<PostedOracleBox>, Vec<String>)>) {
+    ADD_MEMPOOL_PRICES.with(|c| c.set(true));
+    LAST_CANDIDATES.with(|c| *c.borrow_mut() = None);
+    let out = build();
+    ADD_MEMPOOL_PRICES.with(|c| c.set(false));
+    (out, LAST_CANDIDATES.with(|c| c.borrow_mut().take()))
+}
+
+/// Run one build from exactly these posted boxes: no box scan, no mempool prices.
+pub(crate) fn with_fixed_boxes<T>(boxes: Vec<PostedOracleBox>, build: impl FnOnce() -> T) -> T {
+    FIXED_BOXES.with(|c| *c.borrow_mut() = Some(boxes));
+    let out = build();
+    FIXED_BOXES.with(|c| *c.borrow_mut() = None);
+    out
+}
+
 #[derive(Debug, Error)]
 pub enum RefreshActionError {
     #[error("Refresh failed, not enough datapoints. The minimum number of datapoints within the deviation range: required minumum {expected}, found {found_num} from public keys {found_public_keys:?},")]
@@ -65,6 +99,9 @@ pub enum RefreshActionError {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Refresh outputs are born at L−1 instead of L (see `build_refresh_action`). `false` restores L.
+pub(crate) const BORN_ONE_BELOW_INCLUSION: bool = true;
+
 pub fn build_refresh_action(
     pool_box_source: &dyn PoolBoxSource,
     refresh_box_source: &dyn RefreshBoxSource,
@@ -77,19 +114,54 @@ pub fn build_refresh_action(
     change_address: Address,
     buyback_box_source: Option<&dyn BuybackBoxSource>,
 ) -> Result<(RefreshAction, RefreshActionReport), RefreshActionError> {
-    let tx_fee = *BASE_FEE;
+    let tx_fee = *REFRESH_FEE;
     let in_pool_box = pool_box_source.get_pool_box()?;
     let in_refresh_box = refresh_box_source.get_refresh_box()?;
+    // Datapoint window stays on the observed tip: creation > tip - EL
+    // is the same cut as creation >= (tip + 1) - EL, i.e. valid in the next block.
     let min_start_height = height - in_refresh_box.contract().epoch_length();
+    // Outputs must be born at the next block. The node proves scripts at the
+    // last header's height, so a refresh built at `height` is false until that
+    // block is already in the chain (one block late).
+    let inclusion = height + 1u32;
+    // 29 Nov 2026: outputs are born one block below inclusion (L−1), as the leading collector does.
+    // Before block L−1 is applied the node's API rejects creationHeight > fullHeight + 1 at once
+    // ("Malformed … creationHeight"), so a refresh born at L lost its place in the node's queue on
+    // the header line and came back ~40 ms after the block, behind another collector's tx born at L−1.
+    // Scripts are still proved for `inclusion`; only the boxes' creationHeight changes.
+    let born = if BORN_ONE_BELOW_INCLUSION { height } else { inclusion };
     let in_pool_box_epoch_id = in_pool_box.epoch_counter();
-    let mut in_oracle_boxes: Vec<PostedOracleBox> = datapoint_src
-        .get_posted_datapoint_boxes()?
+    let fixed = FIXED_BOXES.with(|c| c.borrow_mut().take());
+    let from_fixed = fixed.is_some();
+    let source_boxes = match fixed {
+        Some(boxes) => boxes,
+        None => datapoint_src.get_posted_datapoint_boxes()?,
+    };
+    let mut in_oracle_boxes: Vec<PostedOracleBox> = source_boxes
         .into_iter()
         .filter(|b| {
             b.get_box().creation_height > min_start_height.0
                 && b.epoch_counter() == in_pool_box_epoch_id
         })
         .collect();
+    let add_mempool = !from_fixed && ADD_MEMPOOL_PRICES.with(|c| c.get());
+    // A fixed set is already checked against block L−1. Our own earlier refresh may sit in the
+    // mempool spending these very boxes; the mempool drop would then empty the set.
+    let mempool_ids = if from_fixed {
+        Vec::new()
+    } else {
+        append_mempool_prices(
+            node_api,
+            &mut in_oracle_boxes,
+            min_start_height.0,
+            in_pool_box_epoch_id,
+            add_mempool,
+        )
+    };
+    if add_mempool {
+        LAST_CANDIDATES
+            .with(|c| *c.borrow_mut() = Some((in_oracle_boxes.clone(), mempool_ids.clone())));
+    }
     let deviation_range = max_deviation_percent;
     in_oracle_boxes.sort_by_key(|b| b.rate());
     let valid_in_oracle_boxes_datapoints = filtered_oracle_boxes_by_rate(
@@ -110,22 +182,86 @@ pub fn build_refresh_action(
                 .collect(),
         });
     }
+    let my_oracle_pk = *address_to_p2pk(&oracle_address.address()).unwrap().h;
+    // 16 Nov 2026, block 1917986: our L−2 guess carried 2 confirmed + 8 mempool prices; the
+    // other collector's chain-only refresh had 8, the same fee and fewer bytes, so it pushed ours out.
+    // The guess takes from the mempool only the prices still missing up to min_data_points
+    // (our own price always stays). Confirmed in-deviation prices are never cut.
+    // 25 Nov 2026: off (`TRIM_GUESS_TO_MIN_DATA_POINTS`). The trimmed prices usually arrive in
+    // block L−1 and then were left out of our refresh; the guess now carries every mempool price.
+    let valid_in_oracle_boxes = if TRIM_GUESS_TO_MIN_DATA_POINTS && add_mempool && !mempool_ids.is_empty() {
+        let rows: Vec<(String, bool)> = valid_in_oracle_boxes
+            .iter()
+            .map(|b| (b.get_box().box_id().to_string(), b.public_key() == my_oracle_pk))
+            .collect();
+        let trim = mempool_ids_to_trim(&rows, &mempool_ids, min_data_points.0.max(0) as usize);
+        if trim.is_empty() {
+            valid_in_oracle_boxes
+        } else {
+            log::info!(
+                "Refresh mempool prices: {} not needed for {} prices, left out of the guess",
+                trim.len(),
+                min_data_points.0
+            );
+            LAST_CANDIDATES.with(|c| {
+                if let Some((cands, ids)) = c.borrow_mut().as_mut() {
+                    cands.retain(|b| !trim.contains(&b.get_box().box_id().to_string()));
+                    ids.retain(|id| !trim.contains(id));
+                }
+            });
+            valid_in_oracle_boxes
+                .into_iter()
+                .filter(|b| !trim.contains(&b.get_box().box_id().to_string()))
+                .collect()
+        }
+    } else {
+        valid_in_oracle_boxes
+    };
+    // Every confirmed in-deviation datapoint of the epoch. Do not drop them to shrink the tx.
     let rate = calc_pool_rate(valid_in_oracle_boxes.iter().map(|b| b.rate()).collect());
     let reward_decrement = valid_in_oracle_boxes.len() as u64 * 2;
-    let out_refresh_box = build_out_refresh_box(&in_refresh_box, height)?;
-    let my_oracle_pk = *address_to_p2pk(&oracle_address.address()).unwrap().h;
-    let mut out_oracle_boxes =
-        build_out_oracle_boxes(&valid_in_oracle_boxes, height, &my_oracle_pk)?;
+    let out_refresh_box = build_out_refresh_box(&in_refresh_box, born)?;
+    let my_in_oracle = valid_in_oracle_boxes
+        .iter()
+        .find(|b| b.public_key() == my_oracle_pk)
+        .ok_or(RefreshActionError::MyOracleBoxNoFound)?;
+    let min_storage_rent = my_in_oracle.contract().parameters().min_storage_rent;
+    let seat_plus_fee = min_storage_rent.checked_add(&tx_fee).unwrap();
+    let pay_from_seat = my_in_oracle.get_box().value >= seat_plus_fee;
+    let my_collected_value = if pay_from_seat {
+        Some(my_in_oracle.get_box().value.checked_sub(&tx_fee).unwrap())
+    } else {
+        None
+    };
+    let mut out_oracle_boxes = build_out_oracle_boxes(
+        &valid_in_oracle_boxes,
+        born,
+        &my_oracle_pk,
+        my_collected_value,
+    )?;
 
     let in_buyback_box_opt = buyback_box_source
         .map(|s| s.get_buyback_box())
         .transpose()?
         .flatten();
 
-    let unspent_boxes =
-        node_api.get_unspent_boxes_by_address(&oracle_address.to_base58(), tx_fee, vec![])?;
-    let box_selector = SimpleBoxSelector::new();
-    let selection = box_selector.select(unspent_boxes, tx_fee, &[])?;
+    let (mut wallet_boxes, change_boxes) = if pay_from_seat {
+        log::info!(
+            "Refresh fee paid from oracle seat surplus ({} -> {}), no wallet input",
+            my_in_oracle.get_box().value.as_i64(),
+            my_collected_value.unwrap().as_i64()
+        );
+        (Vec::new(), Vec::new())
+    } else {
+        let unspent_boxes =
+            node_api.get_unspent_boxes_by_address(&oracle_address.to_base58(), tx_fee, vec![])?;
+        let box_selector = SimpleBoxSelector::new();
+        let selection = box_selector.select(unspent_boxes, tx_fee, &[])?;
+        (
+            selection.boxes.as_vec().clone(),
+            selection.change_boxes,
+        )
+    };
 
     let mut input_boxes = vec![
         in_pool_box.get_box().clone(),
@@ -147,7 +283,7 @@ pub fn build_refresh_action(
         valid_in_oracle_boxes.len()
     );
 
-    let out_pool_box = build_out_pool_box(&in_pool_box, height, rate, reward_decrement, None)?;
+    let out_pool_box = build_out_pool_box(&in_pool_box, born, rate, reward_decrement, None)?;
     let mut output_candidates = vec![out_pool_box, out_refresh_box];
     if let Some(buyback_box) = in_buyback_box_opt {
         log::debug!("Found buyback box id {:?}", buyback_box.get_box().box_id());
@@ -159,7 +295,7 @@ pub fn build_refresh_action(
             input_boxes.push(buyback_box.get_box().clone());
             let out_pool_box_w_buyback_rewards = build_out_pool_box(
                 &in_pool_box,
-                height,
+                born,
                 rate,
                 reward_decrement,
                 Some(
@@ -168,7 +304,7 @@ pub fn build_refresh_action(
                         .unwrap(),
                 ),
             )?;
-            let out_buyback_box = buyback_box.new_with_one_reward_token(height);
+            let out_buyback_box = buyback_box.new_with_one_reward_token(born);
             output_candidates.remove(0);
             output_candidates.insert(0, out_pool_box_w_buyback_rewards);
             // should be at index 2 (checked in the contract of the buyback input box)
@@ -178,17 +314,17 @@ pub fn build_refresh_action(
         }
     };
     input_boxes.append(&mut valid_in_oracle_raw_boxes);
-    input_boxes.append(selection.boxes.as_vec().clone().as_mut());
+    input_boxes.append(&mut wallet_boxes);
     output_candidates.append(&mut out_oracle_boxes);
 
     let box_selection = BoxSelection {
         boxes: input_boxes.clone().try_into().unwrap(),
-        change_boxes: selection.change_boxes,
+        change_boxes,
     };
     let mut b = TxBuilder::new(
         box_selection,
         output_candidates,
-        height.0,
+        born.0,
         tx_fee,
         change_address,
     );
@@ -227,6 +363,100 @@ pub fn build_refresh_action(
         },
         report,
     ))
+}
+
+/// A confirmed box spent by a mempool tx is always dropped, otherwise the refresh would
+/// fight that tx. With `add`, prices that are still only in the mempool are also taken
+/// (the L−2 guess only); their box ids are returned.
+fn append_mempool_prices(
+    node_api: &dyn NodeApiTrait,
+    boxes: &mut Vec<PostedOracleBox>,
+    min_start_height: u32,
+    epoch_id: crate::oracle_types::EpochCounter,
+    add: bool,
+) -> Vec<String> {
+    let mut added_ids = Vec::new();
+    let (mempool_boxes, spent_ids) = node_api.mempool_boxes();
+    if mempool_boxes.is_empty() && spent_ids.is_empty() {
+        return added_ids;
+    }
+    let spent: std::collections::HashSet<String> = spent_ids.into_iter().collect();
+    let before = boxes.len();
+    boxes.retain(|b| !spent.contains(&b.get_box().box_id().to_string()));
+    let dropped = before - boxes.len();
+    let mut have: std::collections::HashSet<String> = boxes
+        .iter()
+        .map(|b| b.get_box().box_id().to_string())
+        .collect();
+    let wrapper_inputs = &crate::pool_config::POOL_CONFIG.oracle_box_wrapper_inputs;
+    let mut added = 0u32;
+    for ergo_box in mempool_boxes.into_iter().filter(|_| add) {
+        let id = ergo_box.box_id().to_string();
+        if !have.insert(id.clone()) {
+            continue;
+        }
+        let Ok(wrapper) = OracleBoxWrapper::new(ergo_box, wrapper_inputs) else {
+            continue;
+        };
+        let OracleBoxWrapper::Posted(posted) = wrapper else {
+            continue;
+        };
+        if posted.get_box().creation_height <= min_start_height || posted.epoch_counter() != epoch_id
+        {
+            continue;
+        }
+        boxes.push(posted);
+        added_ids.push(id);
+        added += 1;
+    }
+    if added > 0 || dropped > 0 {
+        log::info!(
+            "Refresh mempool prices: added={added} dropped_spent_confirmed={dropped} total={}",
+            boxes.len()
+        );
+    }
+    added_ids
+}
+
+/// On 16 Nov 2026 we cut the L−2 guess down to `min_data_points` mempool prices to keep the
+/// refresh small. 25 Nov 2026: off, so every honest price keeps its reward. The
+/// guess carries every mempool price of the epoch; the check against block L−1 still drops the
+/// ones the block did not confirm and adds the ones it brought.
+const TRIM_GUESS_TO_MIN_DATA_POINTS: bool = false;
+
+/// Mempool prices to leave out of the L−2 guess. `rows` are the in-deviation boxes
+/// (id, is ours), `mempool_ids` the ids taken from the mempool in node order.
+/// Keeps every confirmed box, our own box, and the first mempool boxes until `min` is reached.
+fn mempool_ids_to_trim(
+    rows: &[(String, bool)],
+    mempool_ids: &[String],
+    min: usize,
+) -> std::collections::HashSet<String> {
+    let from_mempool: std::collections::HashSet<&str> =
+        mempool_ids.iter().map(String::as_str).collect();
+    let confirmed = rows
+        .iter()
+        .filter(|(id, _)| !from_mempool.contains(id.as_str()))
+        .count();
+    let in_rows: std::collections::HashMap<&str, bool> =
+        rows.iter().map(|(id, mine)| (id.as_str(), *mine)).collect();
+    let mut kept = rows
+        .iter()
+        .filter(|(id, mine)| *mine && from_mempool.contains(id.as_str()))
+        .count();
+    let mut trim = std::collections::HashSet::new();
+    for id in mempool_ids {
+        match in_rows.get(id.as_str()) {
+            None | Some(true) => continue,
+            Some(false) => {}
+        }
+        if confirmed + kept < min {
+            kept += 1;
+        } else {
+            trim.insert(id.clone());
+        }
+    }
+    trim
 }
 
 fn filtered_oracle_boxes_by_rate<T>(
@@ -346,10 +576,12 @@ fn build_out_refresh_box(
     .map_err(Into::into)
 }
 
+/// Keep `min_n` boxes from the middle of a rate-sorted list, shifting the window so `my_pk` stays in.
 fn build_out_oracle_boxes(
     valid_oracle_boxes: &Vec<PostedOracleBox>,
     creation_height: BlockHeight,
     my_public_key: &EcPoint,
+    my_collected_value: Option<ergo_lib::ergotree_ir::chain::ergo_box::box_value::BoxValue>,
 ) -> Result<Vec<ErgoBoxCandidate>, RefreshActionError> {
     valid_oracle_boxes
         .iter()
@@ -366,12 +598,17 @@ fn build_out_oracle_boxes(
                     .checked_add(&1u64.try_into().unwrap())
                     .unwrap()
             };
+            let value = if &in_ob.public_key() == my_public_key {
+                my_collected_value.unwrap_or(in_ob.get_box().value)
+            } else {
+                in_ob.get_box().value
+            };
             make_collected_oracle_box_candidate(
                 in_ob.contract(),
                 in_ob.public_key(),
                 in_ob.oracle_token(),
                 reward_token_new,
-                in_ob.get_box().value,
+                value,
                 creation_height,
             )
             .map_err(Into::into)
@@ -381,6 +618,31 @@ fn build_out_oracle_boxes(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guess_takes_only_the_missing_mempool_prices() {
+        let r = |id: &str, mine: bool| (id.to_string(), mine);
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // 1917986: 2 confirmed + 8 mempool, need 8 -> keep 6 mempool, trim 2 (last in node order).
+        let rows = vec![
+            r("c1", false), r("c2", false), r("m1", false), r("m2", false), r("m3", false),
+            r("m4", false), r("m5", false), r("m6", false), r("m7", false), r("m8", false),
+        ];
+        let mp = ids(&["m1", "m2", "m3", "m4", "m5", "m6", "m7", "m8"]);
+        let t = super::mempool_ids_to_trim(&rows, &mp, 8);
+        assert_eq!(t.len(), 2);
+        assert!(t.contains("m7") && t.contains("m8"));
+        // Our own mempool price always stays, even when the chain alone has enough.
+        let rows = vec![r("c1", false), r("c2", false), r("c3", false), r("mine", true), r("m1", false)];
+        let t = super::mempool_ids_to_trim(&rows, &ids(&["m1", "mine"]), 3);
+        assert_eq!(t.into_iter().collect::<Vec<_>>(), vec!["m1".to_string()]);
+        // Short by more than the mempool can give: nothing is trimmed.
+        let rows = vec![r("c1", false), r("m1", false), r("m2", false)];
+        assert!(super::mempool_ids_to_trim(&rows, &ids(&["m1", "m2"]), 8).is_empty());
+        // Mempool ids outside the in-deviation set are ignored.
+        let rows = vec![r("c1", false), r("m2", false)];
+        assert!(super::mempool_ids_to_trim(&rows, &ids(&["gone", "m2"]), 2).is_empty());
+    }
+
     use std::convert::TryFrom;
     use std::convert::TryInto;
     use std::vec;
@@ -509,8 +771,10 @@ mod tests {
 
     #[test]
     fn test_refresh_pool() {
-        let ctx = force_any_val::<ErgoStateContext>();
+        let mut ctx = force_any_val::<ErgoStateContext>();
         let height = BlockHeight(ctx.pre_header.height);
+        // Production signs against the next block. The mock must do the same.
+        ctx.pre_header.height = height.0 + 1;
         let pool_contract_parameters = PoolContractParameters::default();
         let oracle_contract_parameters = OracleContractParameters::default();
         let refresh_contract_parameters = RefreshContractParameters::default();
@@ -604,7 +868,30 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(report.oracle_boxes_collected.len(), 5);
+        assert!(
+            report.oracle_boxes_collected.len() > 4,
+            "in-deviation boxes stay in the refresh, they are not cut to min_data_points"
+        );
+        assert!(report
+            .oracle_boxes_collected
+            .iter()
+            .any(|pk| pk == oracle_pub_key.as_ref()));
+        assert_eq!(
+            action.transaction_context.spending_tx.inputs.len(),
+            2 + report.oracle_boxes_collected.len(),
+            "seat surplus pays the refresh fee, so the wallet is not an input"
+        );
+        // Outputs are born at L−1 (the observed tip); scripts are proved for L (pre-header below).
+        let want_born = if BORN_ONE_BELOW_INCLUSION { height.0 } else { height.0 + 1 };
+        assert!(
+            action
+                .transaction_context
+                .spending_tx
+                .output_candidates
+                .iter()
+                .all(|b| b.creation_height == want_born),
+            "every refresh output is born at {want_born}"
+        );
 
         let _signed_tx = mock_node_api
             .sign_transaction(action.transaction_context)
@@ -747,7 +1034,7 @@ mod tests {
                 .amount
                 .as_u64(),
             &189,
-            "reward tokens should be added to the pool box"
+            "pool reward is 200 minus 2 per in-deviation oracle and 1 for buyback"
         )
     }
 

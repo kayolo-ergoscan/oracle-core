@@ -64,6 +64,15 @@ impl RuntimeDataPointSource {
     }
 }
 
+impl RuntimeDataPointSource {
+    /// Refresh the saved quote. No transaction. Used in the quiet half of the epoch.
+    pub fn warm_price_cache(&self) {
+        if let RuntimeDataPointSource::Predefined(predef) = self {
+            predef::warm_price_cache(predef);
+        }
+    }
+}
+
 impl DataPointSource for RuntimeDataPointSource {
     fn get_datapoint(&self) -> Result<Rate, DataPointSourceError> {
         match self {

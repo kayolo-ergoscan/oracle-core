@@ -51,6 +51,13 @@ impl NodeApiTrait for MockNodeApi<'_> {
         Ok(self.unspent_boxes.clone())
     }
 
+    fn list_unspent_boxes(
+        &self,
+        _address: &P2PKAddressString,
+    ) -> Result<Vec<ErgoBox>, BoxSelectorError> {
+        Ok(self.unspent_boxes.clone())
+    }
+
     fn get_unspent_boxes_by_token_id(
         &self,
         _token_id: &TokenId,
