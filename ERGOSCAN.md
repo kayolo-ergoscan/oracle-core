@@ -113,6 +113,9 @@ So the signed refresh goes out three ways at once
   would count the refresh as invalid and penalize the sender. The refresh is served once, and the
   job ends after 3 s. In our first measurement (29 Nov 2026) the pool's node had applied block
   L−1 about 50 ms before ours.
+  Several pool nodes: one service per node, each with its own control port, and one line per
+  service in `p2p-pool.on` (`127.0.0.1:9078`, `127.0.0.1:9079`, ...). Every service gets the
+  job at the same moment.
 
 Nothing leaves before the check. After it, the same signed bytes go everywhere, so there is
 one id everywhere, and repeated posts at the same tip never sign a new transaction.
@@ -174,7 +177,9 @@ touch p2p-datapoint.on p2p-refresh.on      # rm to switch off; no restart needed
 # optional: a mining pool's node, from a second public address of the server
 oracle-p2p serve --peer <pool node>:9030 --allow-remote --bind <second address> \
   --control 127.0.0.1:9078 --require-have-header --quiet      # add --arm after a dry run
-touch p2p-pool.on
+echo 127.0.0.1:9078 > p2p-pool.on                # one line per service
+# a node that checks a transaction at once, without the reference node's filter
+# (see oracle-p2p README): add --header-inv-trigger --keepalive-header
 ```
 
 Without `ORACLE_NODE_LOG` the tip comes from `/info` and the header poll alone. Without the flag

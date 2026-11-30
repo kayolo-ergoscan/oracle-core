@@ -26,7 +26,9 @@ const CONTROL: &str = "127.0.0.1:9077";
 /// exists (and `REFRESH_FLAG` too). Why: measured on 29 Nov, in 4 of 13 lost races our refresh was
 /// in our node first and the miner still took another one; our node relays our refresh only once
 /// it has applied block L−1 itself, and a pool's node may apply it earlier. Datapoints never go
-/// this way. Relative to the oracle's working directory.
+/// this way. Relative to the oracle's working directory. One service per node: each line of the
+/// file is the control address of one service (`127.0.0.1:9078`, `127.0.0.1:9079`, ...); an empty
+/// file means `POOL_CONTROL` only.
 const POOL_FLAG: &str = "p2p-pool.on";
 const POOL_CONTROL: &str = "127.0.0.1:9078";
 /// The pool copy waits at most this long (our own node keeps `REFRESH_TIMING`).
@@ -259,10 +261,11 @@ fn log_refresh_outcome(tx_id: &str, started: Instant, outcome: PushOutcome, repl
     }
 }
 
-/// The same refresh to the pool service (stage 4), if switched on, as a `pool_job` (see
+/// The same refresh to every pool service in `POOL_FLAG`, if switched on, as a `pool_job` (see
 /// `CHECKED_HEADER`). Runs on a thread of its own; the caller only spawns it.
 fn send_pool_copy(tx_id: &str, body: &str, started: Instant) {
-    if !std::path::Path::new(POOL_FLAG).exists() {
+    let controls = pool_controls();
+    if controls.is_empty() {
         return;
     }
     let tx_id = tx_id.to_string();
@@ -278,24 +281,60 @@ fn send_pool_copy(tx_id: &str, body: &str, started: Instant) {
                 log::info!("Refresh p2p pool: job not built, not handed over: tx={tx_id}");
                 return;
             };
-            let socket = match send_job_to(&job, POOL_CONTROL) {
-                Ok(socket) => socket,
-                Err(why) => {
-                    log::info!("Refresh p2p pool: not handed over: tx={tx_id} {why}");
-                    return;
+            // All services get the job first, then the answers are read in turn.
+            let mut sockets = Vec::new();
+            for control in &controls {
+                match send_job_to(&job, control) {
+                    Ok(socket) => sockets.push((control, socket)),
+                    Err(why) => log::info!("Refresh p2p pool {control}: not handed over: tx={tx_id} {why}"),
                 }
-            };
-            let (outcome, reply) = wait_reply(&socket, Duration::from_millis(POOL_DEADLINE_MS + 1500));
-            let ms = started.elapsed().as_millis();
-            match outcome {
-                PushOutcome::Accepted => log::info!("Refresh p2p pool: accepted by the pool node in {ms} ms: tx={tx_id} {reply}"),
-                PushOutcome::NotAccepted(why) => log::info!("Refresh p2p pool: not accepted in {ms} ms: tx={tx_id} {why}"),
-                PushOutcome::Off => {}
+            }
+            let wait_until = started + Duration::from_millis(POOL_DEADLINE_MS + 1500);
+            for (control, socket) in sockets {
+                let left = wait_until.saturating_duration_since(Instant::now()).max(Duration::from_millis(50));
+                let (outcome, reply) = wait_reply(&socket, left);
+                let ms = started.elapsed().as_millis();
+                match outcome {
+                    PushOutcome::Accepted => log::info!("Refresh p2p pool {control}: accepted by the pool node in {ms} ms: tx={tx_id} {reply}"),
+                    PushOutcome::NotAccepted(why) => log::info!("Refresh p2p pool {control}: not accepted in {ms} ms: tx={tx_id} {why}"),
+                    PushOutcome::Off => {}
+                }
             }
         });
     if let Err(err) = spawned {
         log::warn!("Refresh p2p pool: thread failed: {err}");
     }
+}
+
+/// Control sockets of the pool services, one `127.0.0.1:PORT` per line of `POOL_FLAG` (one
+/// service per node). A file with no addresses at all means the first service only. Lines that
+/// are not a loopback address are skipped.
+fn pool_controls() -> Vec<String> {
+    match std::fs::read_to_string(POOL_FLAG) {
+        Ok(text) => parse_pool_controls(&text),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn parse_pool_controls(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    if lines.is_empty() {
+        return vec![POOL_CONTROL.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    for line in lines {
+        if let Ok(addr) = line.parse::<std::net::SocketAddr>() {
+            let addr = addr.to_string();
+            if line.starts_with("127.") && !out.contains(&addr) {
+                out.push(addr);
+            }
+        }
+    }
+    out
 }
 
 /// Kept for callers without a pre-encoded job: reads the JSON back on its own thread.
@@ -452,5 +491,14 @@ mod tests {
         assert_eq!(job["resend_slow_after_ms"], 500);
     }
 
+    #[test]
+    fn pool_controls_from_the_flag_file() {
+        use super::parse_pool_controls as p;
+        assert_eq!(p(""), vec!["127.0.0.1:9078"]);
+        assert_eq!(p("# none yet\n"), vec!["127.0.0.1:9078"]);
+        assert_eq!(p("127.0.0.1:9078\n127.0.0.1:9079\n 127.0.0.1:9079 \n"), vec!["127.0.0.1:9078", "127.0.0.1:9079"]);
+        assert!(p("10.0.0.1:9078\nnot an address\n").is_empty());
+        assert_eq!(p("8.8.8.8:9078\n127.0.0.1:9080\n"), vec!["127.0.0.1:9080"]);
+    }
 }
 
