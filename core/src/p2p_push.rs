@@ -191,6 +191,13 @@ pub(crate) fn prepare_refresh_job(tx: &Transaction) {
         return;
     };
     let tx_id = tx.id().to_string();
+    note_shape(
+        &tx_id,
+        RefreshShape {
+            inputs: tx.inputs.iter().map(|input| input.box_id.to_string()).collect(),
+            size: bytes.len(),
+        },
+    );
     let body = job_json_with(&tx_id, &bytes, REFRESH_TIMING);
     if body.len() > 65_000 {
         return; // the late path reports it
@@ -200,6 +207,74 @@ pub(crate) fn prepare_refresh_job(tx: &Transaction) {
     jobs.push((tx_id, body));
     let extra = jobs.len().saturating_sub(REFRESH_KEEP);
     jobs.drain(..extra);
+}
+
+/// 30 Nov 2026. After a block without a refresh the same epoch is signed again at the next height.
+/// Measured over ten hours: 30 such repeats, our node answered "Double spending attempt" to 29, none
+/// won, and the two fastest pool nodes took none. The node keeps one of two double spends and
+/// replaces it only by a strictly heavier one (fee × 1024 / size), and every refresh pays the same
+/// fee. So a repeat that spends every box of our last sent refresh and is no smaller cannot displace
+/// that one, nor any refresh our node holds against it: it goes to our node only
+/// (`repeat_without_gain`). A repeat that is smaller, or lacks a box of the last one (a price
+/// re-posted or too old for the script at the new height, so the older refreshes drop out of the
+/// mempools), is a new race and goes out as before. So does every first refresh of an epoch: two of
+/// them won although our node answered double spend (a pool node held no rival).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RefreshShape {
+    /// Box ids of the inputs, the pool box first.
+    pub(crate) inputs: Vec<String>,
+    /// Serialized size in bytes: the node's weight divides the fee by it.
+    pub(crate) size: usize,
+}
+
+/// Shape of each recently signed refresh, by tx id.
+static REFRESH_SHAPES: std::sync::Mutex<Vec<(String, RefreshShape)>> = std::sync::Mutex::new(Vec::new());
+/// The last refresh that went beyond our node, and the tip it went at.
+static LAST_SENT: std::sync::Mutex<Option<(u64, RefreshShape)>> = std::sync::Mutex::new(None);
+
+fn note_shape(tx_id: &str, shape: RefreshShape) {
+    let mut shapes = REFRESH_SHAPES.lock().unwrap();
+    shapes.retain(|(id, _)| id != tx_id);
+    shapes.push((tx_id.to_string(), shape));
+    let extra = shapes.len().saturating_sub(REFRESH_KEEP);
+    shapes.drain(..extra);
+}
+
+fn shape_of(tx_id: &str) -> Option<RefreshShape> {
+    REFRESH_SHAPES
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _)| id == tx_id)
+        .map(|(_, shape)| shape.clone())
+}
+
+/// True when `new`, signed at `tip`, is a later repeat for the pool box of `last` that spends all
+/// of its boxes and is no smaller.
+pub(crate) fn is_repeat_without_gain(new: &RefreshShape, tip: u64, last: Option<&(u64, RefreshShape)>) -> bool {
+    let Some((last_tip, last)) = last else {
+        return false;
+    };
+    tip > *last_tip
+        && !new.inputs.is_empty()
+        && new.inputs.first() == last.inputs.first()
+        && new.size >= last.size
+        && last.inputs.iter().all(|b| new.inputs.contains(b))
+}
+
+/// `is_repeat_without_gain` for a signed tx id. Unknown shape or tip: false (sent as before).
+pub(crate) fn repeat_without_gain(tx_id: &str, tip: Option<u64>) -> Option<u64> {
+    let tip = tip?;
+    let shape = shape_of(tx_id)?;
+    let last = LAST_SENT.lock().unwrap();
+    is_repeat_without_gain(&shape, tip, last.as_ref()).then(|| last.as_ref().map(|(t, _)| *t).unwrap_or(0))
+}
+
+/// Remember the refresh that now goes beyond our node.
+pub(crate) fn note_sent(tx_id: &str, tip: Option<u64>) {
+    if let (Some(tip), Some(shape)) = (tip, shape_of(tx_id)) {
+        *LAST_SENT.lock().unwrap() = Some((tip, shape));
+    }
 }
 
 fn first_push_of(tx_id: &str) -> bool {
@@ -489,6 +564,47 @@ mod tests {
         assert_eq!(job["tx_id"], "ab".repeat(32));
         assert!(job.get("after_header_id").is_none());
         assert_eq!(job["resend_slow_after_ms"], 500);
+    }
+
+    fn shape(inputs: &[&str], size: usize) -> RefreshShape {
+        RefreshShape { inputs: inputs.iter().map(|b| b.to_string()).collect(), size }
+    }
+
+    #[test]
+    fn a_later_repeat_of_the_same_boxes_no_smaller_stays_with_our_node() {
+        let last = (100, shape(&["pool", "refresh", "a", "b", "c"], 4655));
+        // Same boxes, next height: the 30 Nov repeats.
+        assert!(is_repeat_without_gain(&shape(&["pool", "refresh", "a", "b", "c"], 4655), 101, Some(&last)));
+        // One price more: bigger, lighter, still nothing to gain.
+        assert!(is_repeat_without_gain(&shape(&["pool", "refresh", "a", "b", "c", "d"], 4949), 102, Some(&last)));
+        // A box of the last one is gone (price re-posted or too old): a new race.
+        assert!(!is_repeat_without_gain(&shape(&["pool", "refresh", "a", "b", "d"], 4655), 101, Some(&last)));
+        // Smaller: heavier, may displace a bigger rival.
+        assert!(!is_repeat_without_gain(&shape(&["pool", "refresh", "a", "b"], 4361), 101, Some(&last)));
+        // Same height: another signature of the first refresh, not a repeat.
+        assert!(!is_repeat_without_gain(&shape(&["pool", "refresh", "a", "b", "c"], 4655), 100, Some(&last)));
+        // Another pool box: a new epoch.
+        assert!(!is_repeat_without_gain(&shape(&["pool2", "refresh", "a", "b", "c"], 4655), 101, Some(&last)));
+        // Nothing sent yet, or an empty shape.
+        assert!(!is_repeat_without_gain(&shape(&["pool", "refresh"], 4655), 101, None));
+        assert!(!is_repeat_without_gain(&shape(&[], 4655), 101, Some(&last)));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+        #[test]
+        fn signing_records_what_the_refresh_spends(tx in proptest::prelude::any::<Transaction>()) {
+            let bytes = tx.sigma_serialize_bytes().unwrap();
+            prepare_refresh_job(&tx);
+            let id = tx.id().to_string();
+            let got = shape_of(&id).unwrap();
+            proptest::prop_assert_eq!(got.size, bytes.len());
+            proptest::prop_assert_eq!(got.inputs.first().cloned(), Some(tx.inputs.first().box_id.to_string()));
+            proptest::prop_assert_eq!(got.inputs.len(), tx.inputs.len());
+            // Unknown tip or unknown tx: never held back.
+            proptest::prop_assert_eq!(repeat_without_gain(&id, None), None);
+            proptest::prop_assert_eq!(repeat_without_gain("unknown", Some(1)), None);
+        }
     }
 
     #[test]

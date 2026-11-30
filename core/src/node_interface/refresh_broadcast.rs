@@ -420,15 +420,26 @@ fn log_outcome(outcome: &SubmitOutcome) {
 /// with that result. The same bytes go to peers on another thread at the same
 /// time, including when the local node answers double-spend. Peer replies do
 /// not delay the local post, and a local 400 is not posted again.
+///
+/// 30 Nov 2026: a repeat for the same epoch that cannot gain anything (`p2p_push::repeat_without_gain`)
+/// asks our node first and goes no further when it answers double spend.
 pub fn broadcast_refresh_json(local_node: &str, tx_id: &str, tx_json: &str) -> Vec<SubmitOutcome> {
     let first_wave = first_wave_for(tx_id);
-    if first_wave {
+    let tip = crate::height_watch::current_tip();
+    let client = local_client();
+    let repeat_of = if first_wave && client.is_some() {
+        crate::p2p_push::repeat_without_gain(tx_id, tip)
+    } else {
+        None
+    };
+    if first_wave && repeat_of.is_none() {
+        crate::p2p_push::note_sent(tx_id, tip);
         // P2P (flag file): our node gets the same bytes by P2P too, first: 29 Nov 2026 a client
         // build before it held the hand-off back by ~24 ms. Usually already handed over by the
         // caller; the datagram was encoded at signing (`push_refresh_now`, once per tx id).
         crate::p2p_push::push_refresh_now(tx_id, tx_json);
     }
-    let Some(client) = local_client() else {
+    let Some(client) = client else {
         return vec![SubmitOutcome {
             url: local_node.to_string(),
             ok: false,
@@ -437,12 +448,27 @@ pub fn broadcast_refresh_json(local_node: &str, tx_id: &str, tx_json: &str) -> V
         }];
     };
     let local = normalize_base(local_node);
-    if first_wave {
+    if first_wave && repeat_of.is_none() {
         let body = tx_json.to_string();
         let local_for_peers = local.clone();
         std::thread::spawn(move || fanout_refresh_to_peers(&local_for_peers, &body));
     }
-    vec![submit_local_refresh(client, &local, tx_json)]
+    let outcome = submit_local_refresh(client, &local, tx_json);
+    if let Some(last_tip) = repeat_of {
+        if outcome.detail.contains("Double spending attempt") {
+            log::info!(
+                "Refresh repeat kept at our node: double spend there, and it spends every box of our refresh sent at tip {last_tip} and is no smaller, so it cannot displace anything (no P2P, pool nodes or peers): tx={tx_id}"
+            );
+        } else {
+            log::info!("Refresh repeat: our node did not answer double spend, sending as usual: tx={tx_id}");
+            crate::p2p_push::note_sent(tx_id, tip);
+            crate::p2p_push::push_refresh_now(tx_id, tx_json);
+            let body = tx_json.to_string();
+            let local_for_peers = local.clone();
+            std::thread::spawn(move || fanout_refresh_to_peers(&local_for_peers, &body));
+        }
+    }
+    vec![outcome]
 }
 
 /// One client for every refresh POST to the local node, built once (a build costs 10-30 ms).
