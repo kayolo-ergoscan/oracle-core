@@ -117,6 +117,12 @@ impl NodeApiTrait for NodeApi {
             Ok(json) => json,
             Err(_) => return (Vec::new(), Vec::new()),
         };
+        use crate::spec_token::TokenIdKind;
+        let pool_nft: String = crate::pool_config::POOL_CONFIG
+            .token_ids
+            .pool_nft_token_id
+            .token_id()
+            .into();
         let mut spent = Vec::new();
         let mut outputs = Vec::new();
         for i in 0.. {
@@ -124,9 +130,19 @@ impl NodeApiTrait for NodeApi {
             if tx.is_null() {
                 break;
             }
+            let refresh = carries_token(tx, &pool_nft);
             for j in 0.. {
                 let inp = &tx["inputs"][j];
                 if inp.is_null() {
+                    break;
+                }
+                // 29 Nov 2026: a pending refresh of this pool (ours or another operator's) is not
+                // a reason to leave a price out. It spends every price box of its round; after a
+                // block without a refresh we dropped them all, found 0 prices and sent nothing,
+                // while the other operator sent a rebuilt one (43 races in 4 days). Competing
+                // refreshes are settled by the node (double spend: the heavier stays, at equal
+                // weight the first). A new datapoint tx of the box's owner still drops its box.
+                if refresh {
                     break;
                 }
                 if let Some(id) = inp["boxId"].as_str() {
@@ -175,6 +191,27 @@ impl NodeApiTrait for NodeApi {
 
 /// More than a node's mempool holds (the reference node keeps 1000 by default).
 const MEMPOOL_READ_LIMIT: u32 = 5000;
+
+/// Does any output of this mempool tx (node JSON) carry `token_id`? For the pool NFT that means
+/// the tx is a refresh of this pool.
+fn carries_token(tx: &json::JsonValue, token_id: &str) -> bool {
+    for j in 0.. {
+        let out = &tx["outputs"][j];
+        if out.is_null() {
+            return false;
+        }
+        for k in 0.. {
+            let asset = &out["assets"][k];
+            if asset.is_null() {
+                break;
+            }
+            if asset["tokenId"].as_str() == Some(token_id) {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 pub struct NodeApi {
     pub node: NodeInterface,
@@ -781,4 +818,25 @@ pub enum NodeApiError {
     WalletError(#[from] WalletError),
     #[error("Refresh broadcast failed: {0}")]
     Broadcast(String),
+}
+
+#[cfg(test)]
+mod carries_token_tests {
+    use super::carries_token;
+
+    #[test]
+    fn a_refresh_is_told_by_the_pool_nft_in_its_outputs() {
+        let refresh = json::parse(
+            r#"{"inputs":[{"boxId":"pool"},{"boxId":"p1"}],
+                "outputs":[{"assets":[{"tokenId":"POOLNFT","amount":1},{"tokenId":"rt","amount":5}]},{"assets":[]}]}"#,
+        )
+        .unwrap();
+        let datapoint = json::parse(
+            r#"{"inputs":[{"boxId":"p1"}],"outputs":[{"assets":[{"tokenId":"ORACLE","amount":1}]},{"assets":[]}]}"#,
+        )
+        .unwrap();
+        assert!(carries_token(&refresh, "POOLNFT"));
+        assert!(!carries_token(&datapoint, "POOLNFT"));
+        assert!(!carries_token(&json::parse(r#"{"inputs":[],"outputs":[]}"#).unwrap(), "POOLNFT"));
+    }
 }
