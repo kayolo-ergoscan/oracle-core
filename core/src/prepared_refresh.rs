@@ -31,6 +31,10 @@ struct Prepared {
     stale: bool,
     /// The first signed guess for this sign tip, kept when the guess watch prepared again.
     alt: Option<Variant>,
+    /// 3 Dec 2026: prepared after the first wave of this epoch, for the block after one that came
+    /// without a refresh. Sent only after the block check (`main::realign_prepared`), never
+    /// before it, and only with what the chain holds (no variant B).
+    next_wave: bool,
 }
 
 /// 29 Nov 2026: the guess watch twice added a price that reached the mempool late, block L−1
@@ -62,12 +66,14 @@ pub(crate) fn store(
     mempool_ids: Vec<String>,
     epoch: EpochCounter,
     min_start_height: u32,
+    next_wave: bool,
 ) {
     let inputs = action.transaction_context.spending_tx.inputs.len();
     log::info!(
-        "Refresh prepared: pool={pool_creation} sign_at_tip={sign_at_tip} inclusion={} inputs={inputs} mempool_prices={}",
+        "Refresh prepared: pool={pool_creation} sign_at_tip={sign_at_tip} inclusion={} inputs={inputs} mempool_prices={}{}",
         sign_at_tip.saturating_add(1),
-        mempool_ids.len()
+        mempool_ids.len(),
+        if next_wave { " wave=next" } else { "" }
     );
     let mut slot = PREPARED.lock().unwrap();
     // A guess prepared again for the same tip keeps the first signed one as its variant.
@@ -103,7 +109,68 @@ pub(crate) fn store(
         min_start_height,
         stale: false,
         alt,
+        next_wave,
     });
+}
+
+/// True when the guess for `sign_at` is a next-wave one (see `Prepared::next_wave`).
+pub(crate) fn next_wave(sign_at: u64) -> bool {
+    PREPARED
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|p| p.sign_at_tip == sign_at && p.next_wave)
+}
+
+/// Inputs of the guess for `sign_at` (and of its earlier variant) that are not prices: the pool
+/// box, the refresh box, a wallet box. If a block spent one of them, the guess can never be valid.
+pub(crate) fn non_price_inputs(sign_at: u64) -> Vec<String> {
+    let slot = PREPARED.lock().unwrap();
+    let Some(prepared) = slot.as_ref() else {
+        return Vec::new();
+    };
+    if prepared.sign_at_tip != sign_at {
+        return Vec::new();
+    }
+    let mut out = inputs_not_prices(&prepared.action, &prepared.candidates);
+    if let Some(alt) = prepared.alt.as_ref() {
+        for id in inputs_not_prices(&alt.action, &alt.candidates) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+fn inputs_not_prices(action: &RefreshAction, candidates: &[PostedOracleBox]) -> Vec<String> {
+    let inputs: Vec<String> = action
+        .transaction_context
+        .spending_tx
+        .inputs
+        .iter()
+        .map(|input| input.box_id.to_string())
+        .collect();
+    let prices: Vec<String> = candidates
+        .iter()
+        .map(|b| b.get_box().box_id().to_string())
+        .collect();
+    ids_not_in(&inputs, &prices)
+}
+
+/// `ids` without the ones in `prices`, order kept.
+pub(crate) fn ids_not_in(ids: &[String], prices: &[String]) -> Vec<String> {
+    let prices: HashSet<&str> = prices.iter().map(String::as_str).collect();
+    ids.iter()
+        .filter(|id| !prices.contains(id.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// The first of `fixed` that `spent` (inputs of a block) contains.
+pub(crate) fn first_spent<'a>(fixed: &'a [String], spent: &[String]) -> Option<&'a String> {
+    let spent: HashSet<&str> = spent.iter().map(String::as_str).collect();
+    fixed.iter().find(|id| spent.contains(id.as_str()))
 }
 
 /// Candidates and mempool ids of the earlier variant, while the guess is not yet checked.
@@ -383,10 +450,24 @@ pub(crate) fn plan_alignment(
 
 #[cfg(test)]
 mod tests {
-    use super::plan_alignment;
+    use super::{first_spent, ids_not_in, plan_alignment};
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn non_price_inputs_are_the_pool_refresh_and_wallet_boxes() {
+        let fixed = ids_not_in(&s(&["pool", "refresh", "p1", "p2", "wallet"]), &s(&["p1", "p2", "p3"]));
+        assert_eq!(fixed, s(&["pool", "refresh", "wallet"]));
+    }
+
+    #[test]
+    fn a_block_that_spent_the_pool_box_is_seen() {
+        let fixed = s(&["pool", "refresh"]);
+        assert_eq!(first_spent(&fixed, &s(&["x", "pool", "p1"])), Some(&"pool".to_string()));
+        assert_eq!(first_spent(&fixed, &s(&["p1", "p2"])), None);
+        assert_eq!(first_spent(&fixed, &s(&[])), None);
     }
 
     #[test]

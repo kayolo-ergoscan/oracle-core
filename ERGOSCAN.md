@@ -59,6 +59,13 @@ so its refresh can only go into block L+1. By then the epoch has usually been co
    [`refresh.rs`](core/src/pool_commands/refresh.rs)). With creation height L, a node that has
    not finished block L−1 would reject the transaction outright.
 5. **Send at once**, three ways in parallel, plus an optional fourth. See the next sections.
+6. **A block without a refresh.** When block L brings no refresh, the epoch stays open and the
+   race repeats at the next block. From L−1 on, the refresh for the block after the tip is also
+   prepared and signed in advance (`PRESIGN_NEXT_WAVE` in [`main.rs`](core/src/main.rs)). Before,
+   it was built only after the new tip, about half a second later. It waits until the body of the
+   new block is read. If that block or an earlier one spent the pool box or the refresh box,
+   nothing is sent. If the block's prices differ from the prepared set, the refresh is rebuilt
+   from the chain. It leaves only with exactly the prices the chain holds.
 
 ## Fair-play rules
 
@@ -74,7 +81,8 @@ rule is a constant with its history in the code.
   number of prices to make it smaller.
 - `SEND_GUESS_WHEN_CHAIN_SHORT = true`. Only when the chain alone has fewer prices than the
   minimum, so that nobody who builds from the chain can collect at this height, the prepared
-  refresh with its mempool prices goes out.
+  refresh with its mempool prices goes out. This applies to block L only: a refresh prepared
+  for a later block of the same epoch (step 6) never carries a mempool price.
 - **The refresh fee is never raised.** While our datapoint is still unconfirmed, no second one is
   built and its fee is not raised ([`inflight_price.rs`](core/src/inflight_price.rs)).
 

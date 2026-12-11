@@ -288,6 +288,20 @@ impl NodeApi {
         Some((outputs, spent))
     }
 
+    /// Whether the local node holds `box_id` in its UTXO set now (`GET /utxo/byId`, no index):
+    /// `Some(true)` on 200, `Some(false)` on 404, `None` on anything else.
+    pub fn box_in_utxo(&self, box_id: &str) -> Option<bool> {
+        let resp = self
+            .node
+            .send_get_req(format!("/utxo/byId/{box_id}").as_str())
+            .ok()?;
+        match resp.status().as_u16() {
+            200 => Some(true),
+            404 => Some(false),
+            _ => None,
+        }
+    }
+
     pub fn get_unspent_boxes_by_address_with_token_filter_option(
         &self,
         address: &P2PKAddressString,

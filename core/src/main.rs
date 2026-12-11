@@ -745,6 +745,20 @@ const REFRESH_SHORT_PAUSE: std::time::Duration = std::time::Duration::from_secs(
 static REFRESH_SHORT: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
     std::sync::Mutex::new(None);
 
+static NEXT_WAVE_FAILED: std::sync::Mutex<Option<(u64, std::time::Instant)>> =
+    std::sync::Mutex::new(None);
+
+fn next_wave_failed_recently(tip: u64) -> bool {
+    NEXT_WAVE_FAILED
+        .lock()
+        .unwrap()
+        .is_some_and(|(t, at)| t == tip && at.elapsed() < REFRESH_SHORT_PAUSE)
+}
+
+fn note_next_wave_failed(tip: u64) {
+    *NEXT_WAVE_FAILED.lock().unwrap() = Some((tip, std::time::Instant::now()));
+}
+
 fn refresh_short_recently(tip: u64) -> bool {
     REFRESH_SHORT
         .lock()
@@ -867,6 +881,29 @@ enum Realign {
 /// How long the check waits for the body of block L−1 before the loop comes back to it.
 const REALIGN_BODY_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// 3 Dec 2026: after a block without a refresh the next wave was built from scratch at the new
+/// tip: ~0.55 s from the header to our node (USD 30.11–2.12: 15 races lost this way, Gold 4;
+/// another collector's new refresh at ~0.09 s).
+/// true: from L−1 on, while the epoch is still open, the refresh for the NEXT block is prepared
+/// and signed in advance, like the L−2 guess. It leaves only after the body of that block was
+/// read and checked: no input of it except prices spent there or gone from our node's UTXO set,
+/// and the price set equal to what the chain holds (variant B never applies to it). What it
+/// sends is what the old path would have built; only the time differs.
+const PRESIGN_NEXT_WAVE: bool = true;
+
+/// Which sign tip to prepare at `tip`, and whether it is a next-wave guess. `first_sign_at` is
+/// L−1 of the epoch: the first guess is prepared on L−2; from L−1 on (no refresh confirmed yet,
+/// the pool box unchanged) each tip prepares for the block after it.
+fn prepare_target(tip: u64, first_sign_at: u64, next_wave: bool) -> Option<(u64, bool)> {
+    if tip.saturating_add(1) == first_sign_at {
+        return Some((first_sign_at, false));
+    }
+    if next_wave && first_sign_at > 0 && tip >= first_sign_at {
+        return Some((tip.saturating_add(1), true));
+    }
+    None
+}
+
 /// Chosen 16 Nov 2026, variants A/B:
 /// false (A) — nothing leaves before the check; when the chain has fewer than 8 prices, nothing at all;
 /// true  (B) — same, but when the chain has fewer than 8 prices (no chain-only collector can refresh
@@ -955,6 +992,10 @@ fn realign_prepared(
         return Realign::Keep;
     };
     if candidates.is_empty() {
+        if prepared_refresh::next_wave(tip) {
+            // A next-wave guess leaves only after the full check below; without prices it can't.
+            return Realign::Skip;
+        }
         // Nothing to compare with; a rebuild from the block alone would be a different refresh.
         prepared_refresh::mark_aligned(tip);
         return Realign::Keep;
@@ -983,6 +1024,27 @@ fn realign_prepared(
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     };
+    let next_wave = prepared_refresh::next_wave(tip);
+    if next_wave {
+        // A refresh in this block (ours or another operator's) spent the pool box: the epoch is over and
+        // the guess can never be valid. Earlier blocks: our node's UTXO set (one GET per box).
+        let fixed = prepared_refresh::non_price_inputs(tip);
+        if let Some(id) = prepared_refresh::first_spent(&fixed, &spent) {
+            log::info!(
+                "Refresh next wave: block {tip} spends {id} of the guess (a refresh landed there), nothing sent"
+            );
+            return Realign::Skip;
+        }
+        if let Some(id) = fixed
+            .iter()
+            .find(|id| node_api.box_in_utxo(id.as_str()) == Some(false))
+        {
+            log::info!(
+                "Refresh next wave: {id} of the guess is no longer unspent at our node, nothing sent"
+            );
+            return Realign::Skip;
+        }
+    }
     let el = u64::try_from(
         POOL_CONFIG
             .refresh_box_wrapper_inputs
@@ -1215,6 +1277,10 @@ fn realign_prepared(
             log::info!(
                 "Refresh realigned to block {tip}: dropped={dropped} added={added}, in deviation {found_num}, need {expected}: nothing to send at this height"
             );
+            if next_wave {
+                // Chain only, as the old next-wave path: no mempool prices (variant B is L−1 only).
+                return Realign::Skip;
+            }
             fresh_guess().unwrap_or(Realign::Short)
         }
         Err(PoolCommandError::RefreshActionError(RefreshActionError::MyOracleBoxNoFound)) => {
@@ -1225,6 +1291,9 @@ fn realign_prepared(
             log::info!(
                 "Refresh realigned to block {tip}: dropped={dropped} added={added}, my own price is not in block {tip} yet: short for us"
             );
+            if next_wave {
+                return Realign::Skip;
+            }
             fresh_guess().unwrap_or(Realign::Short)
         }
         Err(err) => {
@@ -1250,7 +1319,11 @@ fn send_guess_when_short(tip: u64) -> bool {
 }
 
 fn post_realigned(node_api: &NodeApi, tx_id: &str, json: &str) -> EarlyPost {
-    crate::p2p_push::push_refresh_now(tx_id, json);
+    // A next-wave repeat that cannot displace our last sent refresh goes to our node first and
+    // no further (`broadcast_refresh_json`); the first refresh of an epoch is never such a repeat.
+    if crate::p2p_push::repeat_without_gain(tx_id, crate::height_watch::current_tip()).is_none() {
+        crate::p2p_push::push_refresh_now(tx_id, json);
+    }
     let url = crate::oracle_config::ORACLE_CONFIG
         .node_url
         .as_str()
@@ -1262,6 +1335,26 @@ fn post_realigned(node_api: &NodeApi, tx_id: &str, json: &str) -> EarlyPost {
         return done;
     }
     local_retry_loop(node_api, tx_id, json, Some(first))
+}
+
+/// What a post of checked bytes leaves behind: the guess is done unless the post is held.
+fn finish_realigned_post(tip: u64, post: EarlyPost) -> bool {
+    match post {
+        EarlyPost::Accepted => {
+            prepared_refresh::clear();
+            true
+        }
+        EarlyPost::Lost => {
+            note_refresh_lost(tip);
+            prepared_refresh::clear();
+            true
+        }
+        EarlyPost::Held => true,
+        EarlyPost::Skip | EarlyPost::Rejected => {
+            prepared_refresh::clear();
+            true
+        }
+    }
 }
 
 /// Sign once when the tip first reaches L−1. Later tries on that same header
@@ -1284,7 +1377,10 @@ fn submit_prepared_refresh(
         return finish_prepared_post(tip, node_api.post_refresh_json(&tx_id, &json));
     }
     let realign = || realign_prepared(tip, node_api, oracle_pool, change_address, datapoint_source);
-    if let Some((tx_id, json)) = prepared_refresh::early_json(tip) {
+    // A next-wave guess never goes out before the block check: most often the block it waits
+    // for carries a refresh and the guess is void.
+    let next_wave = prepared_refresh::next_wave(tip);
+    if let Some((tx_id, json)) = prepared_refresh::early_json(tip).filter(|_| !next_wave) {
         log::info!(
             "Refresh submit early: tip={tip} inclusion={}",
             tip.saturating_add(1)
@@ -1311,24 +1407,18 @@ fn submit_prepared_refresh(
         }
     }
     match realign() {
-        Realign::Keep => {}
+        Realign::Keep => {
+            if next_wave {
+                if let Some((tx_id, json)) = prepared_refresh::early_json(tip) {
+                    log::info!(
+                        "Refresh next wave: block {tip} came without a refresh and matches the guess, prepared bytes go out: tx={tx_id}"
+                    );
+                    return finish_realigned_post(tip, post_realigned(node_api, &tx_id, &json));
+                }
+            }
+        }
         Realign::Send(tx_id, json) => {
-            return match post_realigned(node_api, &tx_id, &json) {
-                EarlyPost::Accepted => {
-                    prepared_refresh::clear();
-                    true
-                }
-                EarlyPost::Lost => {
-                    note_refresh_lost(tip);
-                    prepared_refresh::clear();
-                    true
-                }
-                EarlyPost::Held => true,
-                EarlyPost::Skip | EarlyPost::Rejected => {
-                    prepared_refresh::clear();
-                    true
-                }
-            };
+            return finish_realigned_post(tip, post_realigned(node_api, &tx_id, &json));
         }
         Realign::Skip => {
             prepared_refresh::clear();
@@ -1702,6 +1792,29 @@ mod prepared_utxo_tests {
     }
 
     #[test]
+    fn next_wave_is_prepared_for_the_block_after_the_tip() {
+        // Pool box at 100, epoch 6: L = 106, L−1 = 105, L−2 = 104.
+        let first_sign_at = 105;
+        assert_eq!(prepare_target(103, first_sign_at, true), None, "too early");
+        assert_eq!(prepare_target(104, first_sign_at, true), Some((105, false)), "the L−2 guess");
+        assert_eq!(prepare_target(105, first_sign_at, true), Some((106, true)), "after the first wave");
+        assert_eq!(prepare_target(108, first_sign_at, true), Some((109, true)), "later waves");
+        // Switched off: only the L−2 guess, as before 3 Dec 2026.
+        assert_eq!(prepare_target(104, first_sign_at, false), Some((105, false)));
+        assert_eq!(prepare_target(105, first_sign_at, false), None);
+        assert_eq!(prepare_target(0, 0, true), None, "no epoch length");
+    }
+
+    #[test]
+    fn a_failed_next_wave_build_waits_at_that_tip_only() {
+        let tip = 9_100_001;
+        assert!(!next_wave_failed_recently(tip));
+        note_next_wave_failed(tip);
+        assert!(next_wave_failed_recently(tip), "no new build every loop pass");
+        assert!(!next_wave_failed_recently(tip + 1), "a new block builds again");
+    }
+
+    #[test]
     fn prepared_bytes_stand_when_block_only_adds_prices() {
         // 24 Nov 2026, variant B: nothing dropped → keep, whatever block L−1 adds.
         assert!(keep_prepared_bytes(0, 0, true));
@@ -1798,6 +1911,7 @@ fn finish_prepared_post(
 
 /// On L−2, build the unsigned refresh once from confirmed boxes and mempool prices.
 /// Later iterations only wait for the height, then sign that tx.
+/// With `PRESIGN_NEXT_WAVE`, the same from L−1 on for the block after the tip (`prepare_target`).
 fn maybe_prepare_refresh(
     pool_state: &PoolState,
     epoch_length: EpochLength,
@@ -1816,13 +1930,17 @@ fn maybe_prepare_refresh(
     let Some(first_legal) = first_legal_refresh_height(pool_creation, el) else {
         return;
     };
-    let sign_at = first_legal.saturating_sub(1);
     let tip = u64::from(height.0);
-    if tip != sign_at.saturating_sub(1) {
+    let Some((sign_at, next_wave)) =
+        prepare_target(tip, first_legal.saturating_sub(1), PRESIGN_NEXT_WAVE)
+    else {
+        return;
+    };
+    if next_wave && next_wave_failed_recently(tip) {
         return;
     }
-    // The only build that may take mempool prices: a guess at block L−1, checked against
-    // that block before sending (`realign_prepared`).
+    // The only build that may take mempool prices: a guess at block L−1 (or, next wave, at the
+    // block after the tip), checked against that block before sending (`realign_prepared`).
     let (built, seen) = crate::pool_commands::refresh::with_mempool_prices(|| {
         build_action(
             PoolCommand::Refresh,
@@ -1833,6 +1951,11 @@ fn maybe_prepare_refresh(
             datapoint_source,
         )
     });
+    if next_wave && !matches!(built, Ok((PoolAction::Refresh(_), _))) {
+        // Not again at this tip for a while: each try is a full build with node reads, and the
+        // loop comes back every 0.2 s (the 16 Nov spin). The old path still runs meanwhile.
+        note_next_wave_failed(tip);
+    }
     match built {
         Ok((PoolAction::Refresh(action), _)) => {
             let (candidates, mempool_ids) = seen.unwrap_or_default();
@@ -1845,6 +1968,7 @@ fn maybe_prepare_refresh(
                 mempool_ids,
                 live.pool_box_epoch_id,
                 min_start_height,
+                next_wave,
             );
             sign_prepared_early(tip, node_api);
         }
