@@ -106,6 +106,7 @@ use inflight_price::unconfirmed_tx_present;
 use state::first_legal_refresh_height;
 use state::price_hold_fast;
 use state::price_post_too_late;
+use state::pool_stands;
 use state::process;
 use state::refresh_watch_pause_ms;
 use state::PoolState;
@@ -647,6 +648,17 @@ fn main_loop_iteration(
                 }
             };
         }
+        // While the pool stands (fewer than `min_data_points` prices agree), `process` answers
+        // Refresh on every pass, so the `else` below never ran and the cached price could stay hours
+        // old. Once this block's refresh try came out short and the race tips are past, one exchange
+        // read per block keeps the next post fresh. It runs after the try, so it never delays a
+        // refresh.
+        if is_refresh
+            && refresh_short_recently(refresh_tip)
+            && pool_stands_now(&pool_state, epoch_length, height)
+        {
+            warm_price_once_per_block(&pool_state, epoch_length, height, datapoint_source);
+        }
     } else {
         warm_price_once_per_block(&pool_state, epoch_length, height, datapoint_source);
     }
@@ -846,6 +858,17 @@ fn warm_price_once_per_block(
     *warmed = tip;
     drop(warmed);
     datapoint_source.warm_price_cache();
+}
+
+fn pool_stands_now(pool_state: &PoolState, epoch_length: EpochLength, height: BlockHeight) -> bool {
+    let PoolState::LiveEpoch(live) = pool_state else {
+        return false;
+    };
+    pool_stands(
+        u64::from(live.latest_pool_box_height.0),
+        u64::from(height.0),
+        u64::try_from(epoch_length.0).unwrap_or(0),
+    )
 }
 
 fn price_hold_is_fast(

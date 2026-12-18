@@ -146,6 +146,11 @@ Getting the datapoint into the epoch is what gives an operator the right to coll
   that tx counts as the datapoint in flight, and no second one is built.
 - With `p2p-datapoint.on` in the working directory, the datapoint also goes to our node over P2P
   first. REST follows as before, and the answer “already in the mempool” counts as success.
+- While the pool stands (too few prices agree, so every pass ends in a refresh try that comes out
+  short), the price was not read again and the next datapoint went out with an hours-old one.
+  Now, once the race blocks L and L+1 are past and this block's try came out short, the exchange
+  price is read once per block, after the try, so it never delays a refresh
+  ([`main.rs`](core/src/main.rs), `pool_stands` in [`state.rs`](core/src/state.rs)).
 
 ## Smaller changes
 

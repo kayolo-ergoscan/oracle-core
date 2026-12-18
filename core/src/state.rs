@@ -78,6 +78,16 @@ pub(crate) fn price_hold_fast(pool_creation: u64, tip: u64, epoch_length: u64) -
     tip == first_legal.saturating_sub(2) || tip == first_legal.saturating_sub(1)
 }
 
+/// The pool box has not moved two blocks after its first legal refresh height `L`: this epoch's
+/// refresh race is over (a won or lost refresh would have moved the box) and the pool waits for
+/// more prices: fewer than `min_data_points` of them agree.
+pub(crate) fn pool_stands(pool_creation: u64, tip: u64, epoch_length: u64) -> bool {
+    match first_legal_refresh_height(pool_creation, epoch_length) {
+        Some(legal) => tip >= legal.saturating_add(2),
+        None => false,
+    }
+}
+
 /// A new price signed at `L−1` is born in block `L` and cannot be spent there.
 /// Only that tip. A later tip already missed the refresh: the stale box has to
 /// be posted again. `tip >= L−1` stays true for every block while the pool box
@@ -462,6 +472,14 @@ mod tests {
         assert!(!price_post_too_late(gold, 1_897_353, 30));
         assert!(!price_post_too_late(gold, 1_897_355, 30));
         assert!(!price_post_too_late(gold, 1_898_163, 30));
+        // Pool box 1940632, epoch 6: L = 1940639. The race tips L and L+1 are not "standing".
+        let short_epoch = 1_940_632u64;
+        assert!(!pool_stands(short_epoch, 1_940_638, 6));
+        assert!(!pool_stands(short_epoch, 1_940_639, 6));
+        assert!(!pool_stands(short_epoch, 1_940_640, 6));
+        assert!(pool_stands(short_epoch, 1_940_641, 6));
+        assert!(pool_stands(short_epoch, 1_940_735, 6));
+        assert!(!pool_stands(short_epoch, 1_940_735, 0));
         assert!(!price_hold_window(pool, 1_887_484, 0));
         let publish_cmd = PoolCommand::PublishSubsequentDataPoint { republish: false };
         assert!(skip_inflight_price(&publish_cmd, true, true));
