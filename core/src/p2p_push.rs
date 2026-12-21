@@ -177,7 +177,7 @@ pub(crate) fn push_datapoint(tx: &Transaction) -> PushOutcome {
 /// Refresh jobs encoded when the tx was signed: (tx id, job datagram). 29 Nov 2026, block
 /// 1 927 383: 24 ms passed between "prepared bytes stand" and the job at the service, most of
 /// it reading the signed JSON back (3–7 ms) and encoding it (~1 ms) on two fresh threads, while
-/// the rival's refresh reached our node 17 ms before ours. Signing is not in the race (L−2), so
+/// another operator's refresh reached our node 17 ms before ours. Signing is not in the race (L−2), so
 /// the datagram is built there. A few entries: the guess, its earlier variant, a rebuild.
 static REFRESH_JOBS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
 /// Tx ids already handed over, so a second caller for the same bytes does not push again.
@@ -218,7 +218,7 @@ pub(crate) fn prepare_refresh_job(tx: &Transaction) {
 /// (`repeat_without_gain`). A repeat that is smaller, or lacks a box of the last one (a price
 /// re-posted or too old for the script at the new height, so the older refreshes drop out of the
 /// mempools), is a new race and goes out as before. So does every first refresh of an epoch: two of
-/// them won although our node answered double spend (a pool node held no rival).
+/// them won although our node answered double spend (a pool node held no competing refresh).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RefreshShape {
     /// Box ids of the inputs, the pool box first.
@@ -579,7 +579,7 @@ mod tests {
         assert!(is_repeat_without_gain(&shape(&["pool", "refresh", "a", "b", "c", "d"], 4949), 102, Some(&last)));
         // A box of the last one is gone (price re-posted or too old): a new race.
         assert!(!is_repeat_without_gain(&shape(&["pool", "refresh", "a", "b", "d"], 4655), 101, Some(&last)));
-        // Smaller: heavier, may displace a bigger rival.
+        // Smaller: heavier, may displace a bigger competing refresh.
         assert!(!is_repeat_without_gain(&shape(&["pool", "refresh", "a", "b"], 4361), 101, Some(&last)));
         // Same height: another signature of the first refresh, not a repeat.
         assert!(!is_repeat_without_gain(&shape(&["pool", "refresh", "a", "b", "c"], 4655), 100, Some(&last)));
